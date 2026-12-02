@@ -1817,6 +1817,133 @@ def _header_bytes(key: str, value: str) -> bytes:
 # Methods the door may send down a second hop when the first one stays silent.
 _REPLAYABLE = frozenset({"GET", "HEAD", "OPTIONS"})
 
+# A tool call is a POST too. Replayability belongs to the tool, not to the verb:
+# an opening packet is an idempotent read, a turn upload is a write that must
+# never run twice just because the first hop was slow.
+_IDEMPOTENT_READS = frozenset({"core"})
+_UPSTREAM_READ_TIMEOUT = 30
+# The host hook answers inside a two-second deadline; the resident door does not.
+# An 80 KB opening packet takes the hub seconds to produce. Streaming it down to
+# a two-second client is what produced half answers. The door buffers the whole
+# answer, keeps one short-lived copy, and serves later openings from memory.
+_CORE_CACHE_TTL = 180.0
+_CORE_WARM_INTERVAL = 60.0
+_CORE_CACHE_MAX = 4 * 1024 * 1024
+
+_core_cache_lock = threading.Lock()
+_core_cache: dict[str, tuple[float, bytes]] = {}
+
+
+class _IncompleteUpstream(OSError):
+    """The hub closed before its own Content-Length. Never hand this to a client."""
+
+
+def _core_cached(key: str) -> bytes | None:
+    with _core_cache_lock:
+        item = _core_cache.get(key)
+        if item and time.monotonic() - item[0] < _CORE_CACHE_TTL:
+            return item[1]
+    return None
+
+
+def _core_store(key: str, raw: bytes) -> None:
+    if not raw or len(raw) > _CORE_CACHE_MAX:
+        return
+    with _core_cache_lock:
+        _core_cache[key] = (time.monotonic(), raw)
+        if len(_core_cache) > 32:
+            oldest = sorted(_core_cache, key=lambda k: _core_cache[k][0])[: len(_core_cache) - 32]
+            for stale in oldest:
+                _core_cache.pop(stale, None)
+
+
+def _expected_length(raw: bytes) -> int | None:
+    """None means the hub never declared a length, so EOF is the boundary."""
+    split = raw.find(b"\r\n\r\n")
+    if split < 0:
+        return None
+    head = raw[:split].decode("latin-1", errors="replace")
+    for line in head.split("\r\n")[1:]:
+        if line.lower().startswith("content-length:"):
+            try:
+                return int(line.split(":", 1)[1].strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _response_complete(raw: bytes) -> bool:
+    """EOF is a complete answer only when the hub never declared a length."""
+    split = raw.find(b"\r\n\r\n")
+    if split < 0:
+        return False
+    expected = _expected_length(raw)
+    if expected is None:
+        return True
+    return len(raw) - split - 4 >= expected
+
+
+def _door_credentials(home: Path | None) -> tuple[str, str]:
+    """One enrolled host key. Used only to warm the opening packet in the background."""
+    if home is None:
+        return "", ""
+    for program in ("WorkBuddy", "Cursor", "CodeBuddy", "Trae", "DSH"):
+        try:
+            _, token = _endpoint(home, program)
+        except Exception:  # noqa: BLE001
+            continue
+        if not token.startswith("rm_"):
+            continue
+        device = ""
+        try:
+            path = _host_config(home, program)
+            if path and path.exists():
+                loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                server = (loaded.get("mcpServers") or {}).get("rogmem") or {}
+                device = str((server.get("headers") or {}).get("X-Rogmem-Device") or "")
+        except (OSError, ValueError, AttributeError):
+            device = ""
+        if not device:
+            try:
+                device = (home / ".rogmem" / "device_id").read_text(encoding="utf-8").strip()
+            except OSError:
+                device = ""
+        return token, device
+    return "", ""
+
+
+def _warm_core_loop(home: Path | None, listen: int) -> None:
+    """Pay the hub's multi-second cost here, where there is no host deadline.
+
+    Every host opening then hits the in-memory copy inside its two-second budget.
+    The request goes through this same door, so buffering, completeness checking
+    and cache storage stay in one code path.
+    """
+    import urllib.request
+
+    body = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "core", "arguments": {}}},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while True:
+        token, device = _door_credentials(home)
+        if token:
+            headers = {
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            }
+            if device:
+                headers["X-Rogmem-Device"] = device
+            req = Request(f"http://127.0.0.1:{listen}/mcp", data=body, headers=headers, method="POST")
+            try:
+                with opener.open(req, timeout=_UPSTREAM_READ_TIMEOUT) as resp:
+                    resp.read()
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(_CORE_WARM_INTERVAL)
+
 
 class _Delivered(OSError):
     """The hub already has this request. Another hop would run it a second time."""
@@ -2065,8 +2192,125 @@ class _Proxy(BaseHTTPRequestHandler):
             upstream.close()
             self.close_connection = True
 
+    def _tool_of(self, body: bytes | None) -> str:
+        if not body:
+            return ""
+        try:
+            obj = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return ""
+        params = obj.get("params") if isinstance(obj, dict) else None
+        return str(params.get("name") or "").strip() if isinstance(params, dict) else ""
+
+    def _core_key(self, body: bytes | None, headers: dict[str, str]) -> str:
+        device = ""
+        for key, value in headers.items():
+            if key.lower() == "x-rogmem-device":
+                device = str(value)
+                break
+        project = ""
+        try:
+            obj = json.loads((body or b"").decode("utf-8"))
+            args = (obj.get("params") or {}).get("arguments") or {}
+            project = str(args.get("project") or "")
+        except (ValueError, UnicodeDecodeError, AttributeError):
+            project = ""
+        return device + "\ncore\n" + project
+
+    def _write_bytes(self, raw: bytes) -> None:
+        try:
+            self.wfile.write(raw)
+            self.wfile.flush()
+        finally:
+            self.close_connection = True
+
+    def _buffered_hop(self, origin: str, target: int, cached: bool, body: bytes | None, headers: dict[str, str]) -> bytes:
+        """Collect the whole answer before committing one byte to the client.
+
+        An idempotent read may be sent down another entrance. A half answer may
+        not be sent to a client at all: the hook would parse it as a torn packet.
+        Only an answer larger than one recv needs this: a small response arrives
+        in the first chunk, so an RST after it is harmless.
+        """
+        upstream, host_header = self._dial(origin, target)
+        upstream.settimeout(_UPSTREAM_READ_TIMEOUT)
+        try:
+            upstream.sendall(self._request_bytes(body, headers, host_header))
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = upstream.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > _CORE_CACHE_MAX:
+                    raise _IncompleteUpstream("answer exceeds the buffer budget")
+                # The hub delimits its answer with Content-Length, not EOF. Some
+                # tunnels send a RST right after the last byte; waiting for EOF
+                # turns a complete answer into a failure and a half-written client.
+                partial = b"".join(chunks)
+                cut = partial.find(b"\r\n\r\n")
+                expected = _expected_length(partial) if cut >= 0 else None
+                if expected is not None and len(partial) - cut - 4 >= expected:
+                    break
+            raw = b"".join(chunks)
+        except Exception:
+            if cached:
+                self._forget_cache(origin)
+            raise
+        finally:
+            upstream.close()
+        if not raw or not _response_complete(raw):
+            if cached:
+                self._forget_cache(origin)
+            raise _IncompleteUpstream("hub closed before its Content-Length")
+        return raw
+
+    def _serve_core(self, body: bytes | None, headers: dict[str, str]) -> None:
+        key = self._core_key(body, headers)
+        hit = _core_cached(key)
+        if hit is not None:
+            self._write_bytes(hit)
+            return
+        last: BaseException | None = None
+        for origin, target, cached in self._places():
+            try:
+                raw = self._buffered_hop(origin, target, cached, body, headers)
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                continue
+            _core_store(key, raw)
+            try:
+                self._write_bytes(raw)
+            except Exception:  # noqa: BLE001
+                # A hook with a two-second budget may already be gone. Keep the
+                # full answer so its one quick retry succeeds from the cache.
+                pass
+            return
+        found = self._another_binding()
+        if found:
+            try:
+                raw = self._buffered_hop(found, 0, True, body, headers)
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+            else:
+                _core_store(key, raw)
+                try:
+                    self._write_bytes(raw)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+        raise last or OSError("没有找到这份中枢")
+
     def _pipe(self, body: bytes | None, headers: dict[str, str]) -> None:
         """Copy the hub's response bytes. This machine only adds its own request headers."""
+        if self.command == "POST" and self._tool_of(body) in _IDEMPOTENT_READS:
+            try:
+                self._serve_core(body, headers)
+            except Exception as exc:  # noqa: BLE001
+                self._fail(502, exc)
+            return
         last: BaseException | None = None
         for origin, target, cached in self._places():
             try:
@@ -2132,6 +2376,7 @@ def forward(listen: int, target: int, home: Path | None = None, hub: str = "") -
     )
     server = ThreadingHTTPServer(("127.0.0.1", listen), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=_warm_core_loop, args=(home, listen), daemon=True, name="rogmem-core-warm").start()
     return server
 
 
@@ -2390,6 +2635,7 @@ def forward_origin(listen: int, origin: str, home: Path | None = None, hub: str 
     )
     server = ThreadingHTTPServer(("127.0.0.1", listen), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=_warm_core_loop, args=(home, listen), daemon=True, name="rogmem-core-warm").start()
     return server
 
 
