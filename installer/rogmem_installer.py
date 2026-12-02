@@ -39,6 +39,7 @@ _netstat_lock = threading.Lock()
 _BINDING_TTL = 2.0
 _binding_snapshot: tuple[float, str] | None = None
 _binding_lock = threading.Lock()
+_origin_lock = threading.Lock()
 
 
 def find_rogmem(start: int = 10000, end: int = 10050) -> int | None:
@@ -1821,6 +1822,10 @@ class _Delivered(OSError):
     """The hub already has this request. Another hop would run it a second time."""
 
 
+class _ResponseStarted(OSError):
+    """Bytes already reached the client. No hop may append to a committed stream."""
+
+
 class _Proxy(BaseHTTPRequestHandler):
     target = 0
     home: Path | None = None
@@ -1910,20 +1915,23 @@ class _Proxy(BaseHTTPRequestHandler):
 
     def _places(self):
         """Where this hub may answer. A cached binding is tried first and is not the entrance."""
-        cls = type(self)
-        cached = str(getattr(cls, "cached_origin", "") or "").strip()
-        recorded = str(getattr(cls, "recorded_origin", "") or "").strip()
+        with _origin_lock:
+            cls = type(self)
+            cached = str(getattr(cls, "cached_origin", "") or "").strip()
+            recorded = str(getattr(cls, "recorded_origin", "") or "").strip()
+            target = int(getattr(cls, "recorded_target", 0) or 0)
         if cached:
             yield cached, 0, True
         if recorded and recorded.rstrip("/") != cached.rstrip("/"):
             yield recorded, 0, False
         elif not recorded:
-            yield "", int(getattr(cls, "recorded_target", 0) or 0), False
+            yield "", target, False
 
     def _forget_cache(self, origin: str) -> None:
-        cls = type(self)
-        if str(getattr(cls, "cached_origin", "") or "").strip() == origin:
-            cls.cached_origin = ""
+        with _origin_lock:
+            cls = type(self)
+            if str(getattr(cls, "cached_origin", "") or "").strip() == origin:
+                cls.cached_origin = ""
 
     def _dial(self, origin: str, target: int):
         """Open one candidate. Connecting uses the entrance budget so a silent hop cannot hide the next."""
@@ -1995,7 +2003,8 @@ class _Proxy(BaseHTTPRequestHandler):
                 if last is not None:
                     raise last
                 raise
-            type(self).cached_origin = found
+            with _origin_lock:
+                type(self).cached_origin = found
             return opened
         if last is not None:
             raise last
@@ -2033,15 +2042,25 @@ class _Proxy(BaseHTTPRequestHandler):
             raise TimeoutError("silent hop")
         if cached:
             upstream.settimeout(120)
+        committed = False
         try:
             self.wfile.write(first)
             self.wfile.flush()
+            committed = True
             while True:
                 chunk = upstream.recv(65536)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
                 self.wfile.flush()
+        except Exception as exc:
+            # A hook with a short budget drops the socket mid-stream. Retrying
+            # the next hop appends a SECOND response onto bytes already sent
+            # (IncompleteRead / UnicodeDecodeError). Do not retry, and do not
+            # write an error page onto a committed stream either.
+            if committed or (sent and not replayable):
+                raise _ResponseStarted(str(exc)) from exc
+            raise
         finally:
             upstream.close()
             self.close_connection = True
@@ -2053,6 +2072,10 @@ class _Proxy(BaseHTTPRequestHandler):
             try:
                 self._copy_hop(origin, target, cached, body, headers)
                 return
+            except _ResponseStarted:
+                # Stream is half-written; close_connection is already set.
+                # The host retries. Writing anything here would splice again.
+                return
             except _Delivered as exc:
                 self._fail(504, exc)
                 return
@@ -2062,6 +2085,8 @@ class _Proxy(BaseHTTPRequestHandler):
         if found:
             try:
                 self._copy_hop(found, 0, True, body, headers)
+                return
+            except _ResponseStarted:
                 return
             except _Delivered as exc:
                 self._fail(504, exc)
