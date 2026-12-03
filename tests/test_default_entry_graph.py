@@ -90,7 +90,7 @@ def test_remote_open_is_the_graph(tmp_path, monkeypatch):
         assert "记忆星图" in resp.text
         assert "<h1>记忆星图</h1>" not in resp.text
         assert "id='graph-count'" in resp.text
-        assert "为保障记忆服务通畅，请务必保持本窗口开启或最小化" in resp.text
+        assert "为保障记忆服务通畅，本窗口可隐藏或最小化" in resp.text
         assert "rogmem_channel=1" in resp.headers.get("set-cookie", "")
 
 

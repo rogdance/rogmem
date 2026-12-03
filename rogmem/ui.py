@@ -1339,7 +1339,7 @@ def channel_bar() -> str:
         return ""
     return (
         "<div class='channel-bar'>"
-        "为保障记忆服务通畅，请务必保持本窗口开启或最小化。关闭本窗口，本机AGENT将无法连接ROGMEM记忆中枢！"
+        "为保障记忆服务通畅，本窗口可隐藏或最小化，请勿关闭。关闭本窗口，本机AGENT将无法连接ROGMEM记忆中枢！"
         "</div>"
     )
 
