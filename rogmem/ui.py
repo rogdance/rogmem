@@ -1710,8 +1710,16 @@ html.nav-collapsed button.nav-fold {{
 .toc-group .muted {{ margin: 0; padding: 4px 8px; font-size: 13px; line-height: 1.5; }}
 .nav-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 8px; }}
 .nav-head .wiki-label {{ margin: 0; }}
-button.nav-fold {{ flex: none; width: 28px; height: 28px; min-height: 28px; padding: 0; color: var(--text-secondary); }}
-button.nav-fold svg {{ display: block; width: 16px; height: 16px; }}
+.nav-tools {{ display: flex; align-items: center; gap: 4px; }}
+.nav-find {{ display: none; flex: 1; min-width: 0; align-items: center; gap: 4px; margin: 0; }}
+.nav-head.is-search .nav-find {{ display: flex; }}
+.nav-head.is-search .wiki-label,
+.nav-head.is-search .nav-tools {{ display: none; }}
+html.nav-collapsed .nav-find,
+html.nav-collapsed #crystal-nav-search {{ display: none; }}
+html.nav-collapsed .nav-head.is-search .nav-tools {{ display: flex; }}
+button.nav-fold, button.nav-search {{ flex: none; width: 28px; height: 28px; min-height: 28px; padding: 0; color: var(--text-secondary); }}
+button.nav-fold svg, button.nav-search svg {{ display: block; width: 16px; height: 16px; }}
 button.nav-fold .fold-name {{ display: none; }}
 html.nav-collapsed button.nav-fold svg {{ display: none; }}
 html.nav-collapsed button.nav-fold .fold-name {{ display: block; }}
@@ -1733,8 +1741,8 @@ html.nav-collapsed button.nav-fold {{
 }}
 html.nav-collapsed.nav-dock-right button.nav-fold {{ border-left: 1px solid var(--border); border-right: 0; border-radius: 8px 0 0 8px; }}
 .wiki-filter {{ display: flex; gap: 4px; align-items: center; margin: 0 0 10px; }}
-.wiki-filter select {{ flex: 1; min-width: 0; width: auto; margin: 0; padding: 4px 8px; font-size: 12px; min-height: 28px; }}
-.wiki-filter button.quiet {{ flex: none; min-height: 28px; padding: 4px 8px; font-size: 12px; }}
+.wiki-filter select, .nav-find input {{ flex: 1; min-width: 0; width: auto; margin: 0; padding: 4px 8px; font-size: 12px; min-height: 28px; }}
+.wiki-filter button.quiet, .nav-find button.quiet {{ flex: none; min-height: 28px; padding: 4px 8px; font-size: 12px; }}
 .wiki-label {{ margin: 0 0 8px; font-size: 12px; font-weight: 500; line-height: 1.5; letter-spacing: 0; color: var(--text-muted); }}
 .wiki-article {{ padding: 0 0 72px; max-height: none; overflow: auto; min-width: 0; font-size: 16px; line-height: 1.65; flex: 1; }}
 .wiki-article h1 {{ font-size: 28px; line-height: 1.4; font-weight: 600; letter-spacing: -0.4px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }}
@@ -2210,7 +2218,7 @@ button, .btn {{
   transition: background-color .15s ease, border-color .15s ease, color .15s ease, transform .15s ease;
 }}
 button:hover, .btn:hover {{ background: var(--primary-hover); text-decoration: none; }}
-button:active:not(:disabled):not(.lamp):not(.nav-fold):not(.toc-tab):not(.rev-tick):not(.pick-face):not(.pick-item):not(.nas-row):not(.nas-jump):not([role="menuitem"]),
+button:active:not(:disabled):not(.lamp):not(.nav-fold):not(.nav-search):not(.toc-tab):not(.rev-tick):not(.pick-face):not(.pick-item):not(.nas-row):not(.nas-jump):not([role="menuitem"]),
 .btn:active {{ transform: scale(0.97); }}
 button:disabled, .btn:disabled {{ opacity: .45; cursor: not-allowed; }}
 button.quiet, .btn.quiet {{ background: var(--surface-base); color: var(--text-primary); border: 1px solid var(--border); }}
@@ -2254,8 +2262,10 @@ button.peek:active {{ transform: none; }}
 .lamp.ok i {{ background: var(--status-icon-success); }}
 .lamp.warn i {{ background: var(--status-icon-warning); }}
 .lamp.down i {{ background: var(--status-icon-danger); }}
-.names a, .toc a {{ display: block; padding: 8px 10px; border-radius: 8px; color: var(--text-secondary); text-decoration: none; font-size: 14px; font-weight: 500; line-height: 1.5; transition: background-color .15s ease, color .15s ease; }}
-.names a:hover, .toc a:hover {{ background: var(--surface-hover); color: var(--text-primary); text-decoration: none; }}
+.names a, .toc a, .nav-hits a {{ display: block; padding: 8px 10px; border-radius: 8px; color: var(--text-secondary); text-decoration: none; font-size: 14px; font-weight: 500; line-height: 1.5; transition: background-color .15s ease, color .15s ease; }}
+.names a:hover, .toc a:hover, .nav-hits a:hover {{ background: var(--surface-hover); color: var(--text-primary); text-decoration: none; }}
+.nav-hits a b {{ display: block; font-weight: 500; color: inherit; }}
+.nav-hits a span {{ display: block; margin-top: 2px; font-size: 13px; font-weight: 400; line-height: 1.5; color: var(--text-muted); }}
 .names a.on {{ background: var(--surface-selected); color: var(--text-primary); font-weight: 500; }}
 .crystal-nav select {{ display: block; width: 100%; margin: 0 0 8px; }}
 #graph {{ height: 640px; background: #111111; overflow: hidden; position: relative; }}
@@ -4710,6 +4720,169 @@ try {
 
 
 
+_NAV_SEARCH_SCRIPT = """<script>
+(function () {
+  var wait = 300;
+  var key = "rogmem-crystal-nav-search";
+  var head = document.querySelector(".nav-head");
+  var find = document.getElementById("crystal-nav-find");
+  var input = document.getElementById("crystal-nav-q");
+  var openBtn = document.getElementById("crystal-nav-search");
+  var cancelBtn = document.getElementById("crystal-nav-cancel");
+  var nav = document.getElementById("crystal-nav");
+  var main = document.querySelector(".wiki-main");
+  var entry = main ? main.querySelector(".entry-head") : null;
+  var article = main ? main.querySelector(".wiki-article") : null;
+  var back = document.getElementById("crystal-search-back");
+  if (!head || !find || !input || !article) return;
+  var current = nav ? (nav.getAttribute("data-current") || "") : "";
+  var params = new URLSearchParams(location.search);
+  var origin = params.get("from") || current;
+  var timer = 0;
+  var ticket = 0;
+  var saved = null;
+
+  function read() {
+    try { return JSON.parse(sessionStorage.getItem(key) || "null"); } catch (e) { return null; }
+  }
+  function write(state) {
+    try { sessionStorage.setItem(key, JSON.stringify(state)); } catch (e) {}
+  }
+  function clear() {
+    try { sessionStorage.removeItem(key); } catch (e) {}
+  }
+  function openFind() { head.classList.add("is-search"); input.focus(); }
+  function closeFind() { head.classList.remove("is-search"); }
+  function remember() {
+    if (saved) return;
+    article.querySelectorAll("textarea, input").forEach(function (field) {
+      if (field.tagName === "TEXTAREA") field.textContent = field.value;
+      else field.setAttribute("value", field.value);
+    });
+    saved = { entry: entry ? entry.hidden : false, html: article.innerHTML };
+  }
+  function restore() {
+    if (!saved) return;
+    article.innerHTML = saved.html;
+    if (entry) entry.hidden = saved.entry;
+    saved = null;
+  }
+  function render(items) {
+    remember();
+    if (entry) entry.hidden = true;
+    if (back) back.hidden = true;
+    article.replaceChildren();
+    if (!items || !items.length) {
+      var empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "没有找到结晶。";
+      article.appendChild(empty);
+      return;
+    }
+    var q = input.value.trim();
+    var list = document.createElement("div");
+    list.className = "nav-hits";
+    items.forEach(function (item) {
+      if (!item || !item.id) return;
+      var link = document.createElement("a");
+      link.href = "/admin/crystals/" + encodeURIComponent(item.id)
+        + "?q=" + encodeURIComponent(q)
+        + "&from=" + encodeURIComponent(origin || current);
+      var name = document.createElement("b");
+      name.textContent = item.name || "";
+      var excerpt = document.createElement("span");
+      excerpt.textContent = item.excerpt || "";
+      link.appendChild(name);
+      link.appendChild(excerpt);
+      list.appendChild(link);
+    });
+    list.addEventListener("click", function () {
+      var state = read() || {};
+      state.q = input.value.trim();
+      state.from = origin || current;
+      state.view = "detail";
+      write(state);
+    });
+    article.appendChild(list);
+  }
+  function run(raw) {
+    var text = (raw || "").trim();
+    if (!text) return;
+    var mine = ++ticket;
+    fetch("/admin/api/crystals/search?q=" + encodeURIComponent(text)).then(function (response) {
+      if (!response.ok) throw new Error("search");
+      return response.json();
+    }).then(function (data) {
+      if (mine !== ticket) return;
+      var items = data.items || [];
+      write({ q: text, from: origin || current, items: items, view: "results" });
+      render(items);
+    }).catch(function () {});
+  }
+  if (openBtn) openBtn.addEventListener("click", function () {
+    origin = params.get("from") || current;
+    openFind();
+  });
+  input.addEventListener("input", function () {
+    window.clearTimeout(timer);
+    var text = input.value.trim();
+    if (!text) return;
+    timer = window.setTimeout(function () { run(input.value); }, wait);
+  });
+  find.addEventListener("submit", function (event) {
+    event.preventDefault();
+    window.clearTimeout(timer);
+    run(input.value);
+  });
+  function leave() {
+    window.clearTimeout(timer);
+    ticket += 1;
+    clear();
+    var target = origin || current;
+    var home = "/admin/crystals/" + encodeURIComponent(target || current);
+    var graph = saved && saved.html.indexOf('id="graph"') >= 0;
+    if (!saved && target === current) {
+      closeFind();
+      input.value = "";
+      if (back) back.hidden = true;
+      return;
+    }
+    if (!saved || target !== current || graph) {
+      location.href = home;
+      return;
+    }
+    closeFind();
+    input.value = "";
+    restore();
+    if (back) back.hidden = true;
+  }
+  if (cancelBtn) cancelBtn.addEventListener("click", leave);
+  if (back) back.addEventListener("click", function () {
+    var state = read();
+    openFind();
+    if (state && state.q) input.value = state.q;
+    if (state && state.items) {
+      state.view = "results";
+      write(state);
+      render(state.items);
+      return;
+    }
+    run(input.value);
+  });
+  var initial = (params.get("q") || "").trim();
+  if (initial) {
+    input.value = initial;
+    openFind();
+    var state = read();
+    if (state && state.q === initial && state.view === "results" && state.items) {
+      render(state.items);
+    } else if (back) {
+      back.hidden = false;
+    }
+  }
+})();
+</script>"""
+
 _NAV_FOLD_SCRIPT = """<script>
 (function () {
   var key = "rogmem-crystal-nav";
@@ -4815,7 +4988,9 @@ def _entry_head(detail: dict, lock: str) -> str:
         + "</span>"
     )
     return (
-        f"<div class='entry-head'><h1>{esc(detail['name'])}{lock}</h1>"
+        f"<div class='entry-head'><h1>"
+        f"<button type='button' class='quiet' id='crystal-search-back' hidden>返回</button>"
+        f"{esc(detail['name'])}{lock}</h1>"
         f"<p class='meta'><span class='kind'>{kind}</span>{freshness}</p></div>"
     )
 
@@ -4916,11 +5091,21 @@ def crystal_page(
 </script>"""
     nav_html = (
         "<div class='nav-head'>"
-        "<p class='wiki-label'>结晶导航</p>"
+        "<p class='wiki-label' id='crystal-nav-label'>结晶导航</p>"
+        "<form class='nav-find' id='crystal-nav-find'>"
+        "<input id='crystal-nav-q' type='search' aria-label='搜索结晶' placeholder='搜索结晶'>"
+        "<button class='quiet' type='submit'>搜索</button>"
+        "<button class='quiet' type='button' id='crystal-nav-cancel'>取消</button>"
+        "</form>"
+        "<span class='nav-tools' id='crystal-nav-tools'>"
+        "<button type='button' class='quiet nav-search' id='crystal-nav-search' aria-label='搜索结晶' title='搜索结晶'>"
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'><circle cx='11' cy='11' r='7'/><path d='m20 20-3.5-3.5'/></svg>"
+        "</button>"
         "<button type='button' class='quiet nav-fold' id='crystal-nav-fold' aria-expanded='true' aria-controls='crystal-nav-body' aria-label='收起导航' title='收起导航'>"
         "<svg class='fold-close' xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'><rect width='18' height='18' x='3' y='3' rx='2'/><path d='M9 3v18'/><path d='m16 15-3-3 3-3'/></svg>"
         "<span class='fold-name'>导航</span>"
         "</button>"
+        "</span>"
         "</div>"
         "<div id='crystal-nav-body'>"
         f"<form class='wiki-filter' method='get' action='/admin/crystals/{esc(detail['id'])}'>"
@@ -4930,6 +5115,7 @@ def crystal_page(
         f"<nav class='names'{nav_attrs}>{names}</nav>{nav_script}"
         "</div>"
         + _NAV_FOLD_SCRIPT
+        + _NAV_SEARCH_SCRIPT
     )
     filled_summary = {
         key: value

@@ -781,6 +781,15 @@ async def crystal_nav(request: Request) -> Response:
     return JSONResponse(engine.crystal_nav_slice(type_name, status, offset))
 
 
+@mcp.custom_route("/admin/api/crystals/search", methods=["GET"])
+async def crystal_nav_search(request: Request) -> Response:
+    denied = _guard(request)
+    if denied:
+        return denied
+    query = request.query_params.get("q", "")
+    return JSONResponse(await asyncio.to_thread(engine.crystal_nav_search, query))
+
+
 @mcp.custom_route("/admin/crystals", methods=["GET"])
 async def admin_crystals(request: Request) -> Response:
     denied = _guard(request)

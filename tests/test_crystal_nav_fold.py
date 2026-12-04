@@ -69,7 +69,8 @@ def test_open_nav_meets_the_header_and_the_title_moves_into_the_column():
     assert sheet.startswith("<div class='wiki solo'>")
     assert sheet.index("<aside class='wiki-side'>") < sheet.index("<div class='wiki-main'>")
     column = sheet.split("<div class='wiki-main'>", 1)[1].split("<article class='wiki-article'>", 1)[0]
-    assert column.startswith("<div class='entry-head'><h1>云岚甲")
+    assert column.startswith("<div class='entry-head'><h1>")
+    assert "云岚甲" in column
     style = " ".join(html.split("</style>", 1)[0].split())
     assert "body.reader-screen { --page-pad: 24px;" in style
     assert "body.reader-screen main.reader { display: flex; flex-direction: column; flex: 1; height: auto; min-height: 0; align-items: stretch; padding: 0 var(--page-pad) 48px 0; }" in style
