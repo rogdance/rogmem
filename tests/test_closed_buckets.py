@@ -120,7 +120,7 @@ def test_sealing_one_hour_twice_is_idempotent(tmp_path, monkeypatch):
 
 
 def test_queue_page_does_not_seal_on_the_request(tmp_path, monkeypatch):
-    """Admin reads with sync=False. Closed hours seal in the background, not on the switch."""
+    """The page reads maintained totals. It does not seal, and it does not scan to fill a seal."""
 
     engine = _open(tmp_path, monkeypatch)
     from rogmem import queue_board
@@ -139,7 +139,7 @@ def test_queue_page_does_not_seal_on_the_request(tmp_path, monkeypatch):
     monkeypatch.setattr(queue_board, "_schedule_done_seals", lambda keys: scheduled.append(list(keys)))
     board = view("24h", "all", 1, NOW, sync=False)
     assert sealed == []
-    assert scheduled
+    assert scheduled == []
     assert board["summary"]["queued_tasks"] == 1
     assert board["summary"]["done_tasks"] == 1
 

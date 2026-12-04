@@ -12,7 +12,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from rogmem import activity
-from rogmem.closed_span import closed_hour_keys, hour_bounds, hour_slot_sql, open_tail, partial_prefix
+from rogmem.closed_span import as_utc, closed_hour_keys, hour_bounds, hour_key, hour_slot_sql
 from rogmem.cost import buckets, span_bounds
 from rogmem.progress import STAGES, flow_states
 from rogmem.queue_priority import effective_priority, normalize_lane
@@ -233,12 +233,23 @@ def _pair(con, where: str, params) -> tuple[int, int]:
 
 
 def _live_line_totals(con) -> dict[str, int]:
-    """How many tasks are on the live line. Finished work is not counted here."""
+    """How many tasks are on the live line. Finished work is not counted here.
 
-    queued, queued_chars = _pair(con, "q.state = 'queued'", ())
-    leased, _chars = _pair(con, "q.state = 'leased'", ())
-    failed, _chars = _pair(con, "q.state = 'failed'", ())
-    other, _chars = _pair(con, "q.state NOT IN ('queued', 'leased', 'failed', 'done')", ())
+    The four buckets are maintained when a row changes. This read does not scan the queue.
+    """
+
+    found = {
+        str(bucket): (_num(tasks), _num(chars))
+        for bucket, tasks, chars in _fetch(con, "SELECT bucket, tasks, chars FROM queue_live_tally")
+    }
+
+    def grab(name: str) -> tuple[int, int]:
+        return found.get(name, (0, 0))
+
+    queued, queued_chars = grab("queued")
+    leased, _chars = grab("leased")
+    failed, _chars = grab("failed")
+    other, _chars = grab("other")
     return {
         "queued": queued,
         "queued_chars": queued_chars,
@@ -249,9 +260,12 @@ def _live_line_totals(con) -> dict[str, int]:
 
 
 def _totals(con, span: str, start: datetime, end: datetime) -> dict[str, int]:
+    """List paging needs the window total, not the overview series."""
+
     live = _live_line_totals(con)
-    where, params = _done_window(span, start, end)
-    done, done_chars = _pair(con, where, params)
+    hours, untimed_tasks, untimed_chars = _account_done(con, span, start, end)
+    done = sum(tasks for tasks, _chars in hours.values()) + untimed_tasks
+    done_chars = sum(chars for _tasks, chars in hours.values()) + untimed_chars
     return {
         **live,
         "done": done,
@@ -386,21 +400,184 @@ def _page_rows(
     return [dict(row) for row in found]
 
 
-def install_done_seals(con) -> None:
-    """Seal table for finished hours. A later write into that hour drops the seal.
+def _live_case(state: str) -> str:
+    return f"CASE WHEN {state} IN ('queued', 'leased', 'failed') THEN {state} ELSE 'other' END"
 
-    The hot path must not drop and recreate triggers. That lock is what stalled
-    the probe when a page and a writer met.
+
+def _done_case(clock: str) -> str:
+    return f"CASE WHEN IFNULL(trim({clock}), '') = '' THEN '' ELSE {hour_slot_sql(clock)} END"
+
+
+def _card_chars(source_id: str) -> str:
+    return f"COALESCE((SELECT body_chars FROM source_cards WHERE id = {source_id}), 0)"
+
+
+def _install_queue_tally_triggers(con) -> None:
+    """Move the tally when a queue row or its card length changes. Do not rescan."""
+
+    live_new = _live_case("NEW.state")
+    live_old = _live_case("OLD.state")
+    done_new = _done_case("NEW.finished_at")
+    done_old = _done_case("OLD.finished_at")
+    chars_new = _card_chars("NEW.source_id")
+    chars_old = _card_chars("OLD.source_id")
+    for name in (
+        "queue_done_unseal_insert",
+        "queue_done_unseal_update",
+        "queue_done_unseal_chars",
+        "queue_tally_insert",
+        "queue_tally_update",
+        "queue_tally_delete",
+        "queue_tally_chars",
+        "queue_tally_card_insert",
+    ):
+        con.execute(f"DROP TRIGGER IF EXISTS {name}")
+    con.execute(
+        f"""CREATE TRIGGER queue_tally_insert
+            AFTER INSERT ON queue
+            BEGIN
+              INSERT INTO queue_live_tally(bucket, tasks, chars)
+              SELECT {live_new}, 1, {chars_new}
+              WHERE NEW.state != 'done'
+              ON CONFLICT(bucket) DO UPDATE SET
+                tasks = tasks + excluded.tasks,
+                chars = chars + excluded.chars;
+              INSERT INTO queue_done_bucket(bucket, tasks, chars)
+              SELECT {done_new}, 1, {chars_new}
+              WHERE NEW.state = 'done'
+              ON CONFLICT(bucket) DO UPDATE SET
+                tasks = tasks + excluded.tasks,
+                chars = chars + excluded.chars;
+            END"""
+    )
+    con.execute(
+        f"""CREATE TRIGGER queue_tally_delete
+            AFTER DELETE ON queue
+            BEGIN
+              UPDATE queue_live_tally
+              SET tasks = tasks - 1, chars = chars - {chars_old}
+              WHERE OLD.state != 'done' AND bucket = {live_old};
+              UPDATE queue_done_bucket
+              SET tasks = tasks - 1, chars = chars - {chars_old}
+              WHERE OLD.state = 'done' AND bucket = {done_old};
+            END"""
+    )
+    con.execute(
+        f"""CREATE TRIGGER queue_tally_update
+            AFTER UPDATE OF state, finished_at, source_id ON queue
+            BEGIN
+              UPDATE queue_live_tally
+              SET tasks = tasks - 1, chars = chars - {chars_old}
+              WHERE OLD.state != 'done' AND bucket = {live_old};
+              UPDATE queue_done_bucket
+              SET tasks = tasks - 1, chars = chars - {chars_old}
+              WHERE OLD.state = 'done' AND bucket = {done_old};
+              INSERT INTO queue_live_tally(bucket, tasks, chars)
+              SELECT {live_new}, 1, {chars_new}
+              WHERE NEW.state != 'done'
+              ON CONFLICT(bucket) DO UPDATE SET
+                tasks = tasks + excluded.tasks,
+                chars = chars + excluded.chars;
+              INSERT INTO queue_done_bucket(bucket, tasks, chars)
+              SELECT {done_new}, 1, {chars_new}
+              WHERE NEW.state = 'done'
+              ON CONFLICT(bucket) DO UPDATE SET
+                tasks = tasks + excluded.tasks,
+                chars = chars + excluded.chars;
+            END"""
+    )
+    live_row = _live_case("state")
+    done_row = _done_case("finished_at")
+    con.execute(
+        f"""CREATE TRIGGER queue_tally_chars
+            AFTER UPDATE OF body_chars ON source_cards
+            WHEN IFNULL(NEW.body_chars, 0) != IFNULL(OLD.body_chars, 0)
+            BEGIN
+              UPDATE queue_live_tally
+              SET chars = chars + (IFNULL(NEW.body_chars, 0) - IFNULL(OLD.body_chars, 0)) * (
+                    SELECT COUNT(*) FROM queue
+                    WHERE source_id = NEW.id AND state != 'done' AND {live_row} = queue_live_tally.bucket
+                  )
+              WHERE bucket IN (
+                SELECT {live_row} FROM queue WHERE source_id = NEW.id AND state != 'done'
+              );
+              UPDATE queue_done_bucket
+              SET chars = chars + (IFNULL(NEW.body_chars, 0) - IFNULL(OLD.body_chars, 0)) * (
+                    SELECT COUNT(*) FROM queue
+                    WHERE source_id = NEW.id AND state = 'done' AND {done_row} = queue_done_bucket.bucket
+                  )
+              WHERE bucket IN (
+                SELECT {done_row} FROM queue WHERE source_id = NEW.id AND state = 'done'
+              );
+            END"""
+    )
+    con.execute(
+        f"""CREATE TRIGGER queue_tally_card_insert
+            AFTER INSERT ON source_cards
+            WHEN IFNULL(NEW.body_chars, 0) != 0
+            BEGIN
+              UPDATE queue_live_tally
+              SET chars = chars + IFNULL(NEW.body_chars, 0) * (
+                    SELECT COUNT(*) FROM queue
+                    WHERE source_id = NEW.id AND state != 'done' AND {live_row} = queue_live_tally.bucket
+                  )
+              WHERE bucket IN (
+                SELECT {live_row} FROM queue WHERE source_id = NEW.id AND state != 'done'
+              );
+              UPDATE queue_done_bucket
+              SET chars = chars + IFNULL(NEW.body_chars, 0) * (
+                    SELECT COUNT(*) FROM queue
+                    WHERE source_id = NEW.id AND state = 'done' AND {done_row} = queue_done_bucket.bucket
+                  )
+              WHERE bucket IN (
+                SELECT {done_row} FROM queue WHERE source_id = NEW.id AND state = 'done'
+              );
+            END"""
+    )
+
+
+def _rebuild_queue_tallies(con) -> None:
+    """One pass over rows that already exist. Later writes keep the tally themselves."""
+
+    con.execute("DELETE FROM queue_live_tally")
+    con.execute("DELETE FROM queue_done_bucket")
+    con.execute(
+        f"""INSERT INTO queue_live_tally(bucket, tasks, chars)
+            SELECT {_live_case("q.state")}, COUNT(*), COALESCE(SUM(c.body_chars), 0)
+            {_FROM}
+            WHERE q.state != 'done'
+            GROUP BY 1"""
+    )
+    con.execute(
+        f"""INSERT INTO queue_done_bucket(bucket, tasks, chars)
+            SELECT {_done_case("q.finished_at")}, COUNT(*), COALESCE(SUM(c.body_chars), 0)
+            {_FROM}
+            WHERE q.state = 'done'
+            GROUP BY 1"""
+    )
+
+
+def install_done_seals(con) -> None:
+    """Keep queue totals in small tables. A page reads them instead of scanning.
+
+    Triggers are created once. Recreating them takes the write lock that stalled
+    a page when it met a writer. The first call fills the tables from the rows
+    already stored; after that, each write moves its own bucket.
     """
 
-    ready = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='queue_done_unseal_insert'"
-    ).fetchone()
-    if ready:
-        return
-    slot = hour_slot_sql("finished_at")
-    new_slot = hour_slot_sql("NEW.finished_at")
-    old_slot = hour_slot_sql("OLD.finished_at")
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS list_tally_meta (
+             name TEXT PRIMARY KEY,
+             ready INTEGER NOT NULL
+           )"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS queue_live_tally (
+             bucket TEXT PRIMARY KEY,
+             tasks INTEGER NOT NULL,
+             chars INTEGER NOT NULL
+           )"""
+    )
     con.execute(
         """CREATE TABLE IF NOT EXISTS queue_done_bucket (
              bucket TEXT PRIMARY KEY,
@@ -413,40 +590,32 @@ def install_done_seals(con) -> None:
              bucket TEXT PRIMARY KEY
            )"""
     )
-    con.execute("DROP TRIGGER IF EXISTS queue_done_unseal_insert")
-    con.execute("DROP TRIGGER IF EXISTS queue_done_unseal_update")
-    con.execute("DROP TRIGGER IF EXISTS queue_done_unseal_chars")
-    con.execute(
-        f"""CREATE TRIGGER queue_done_unseal_insert
-            AFTER INSERT ON queue
-            WHEN NEW.state = 'done'
-            BEGIN
-              DELETE FROM queue_done_bucket WHERE bucket = {new_slot};
-              DELETE FROM queue_done_seal WHERE bucket = {new_slot};
-            END"""
-    )
-    con.execute(
-        f"""CREATE TRIGGER queue_done_unseal_update
-            AFTER UPDATE OF state, finished_at ON queue
-            BEGIN
-              DELETE FROM queue_done_bucket WHERE bucket = {old_slot} OR bucket = {new_slot};
-              DELETE FROM queue_done_seal WHERE bucket = {old_slot} OR bucket = {new_slot};
-            END"""
-    )
-    con.execute(
-        f"""CREATE TRIGGER queue_done_unseal_chars
-            AFTER UPDATE OF body_chars ON source_cards
-            BEGIN
-              DELETE FROM queue_done_bucket WHERE bucket IN (
-                SELECT {slot} FROM queue
-                WHERE source_id = NEW.id AND state = 'done' AND IFNULL(trim(finished_at), '') != ''
-              );
-              DELETE FROM queue_done_seal WHERE bucket IN (
-                SELECT {slot} FROM queue
-                WHERE source_id = NEW.id AND state = 'done' AND IFNULL(trim(finished_at), '') != ''
-              );
-            END"""
-    )
+    con.execute("CREATE INDEX IF NOT EXISTS queue_source ON queue(source_id)")
+    if not con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='queue_tally_insert'"
+    ).fetchone():
+        _install_queue_tally_triggers(con)
+    if con.execute("SELECT ready FROM list_tally_meta WHERE name='queue'").fetchone():
+        return
+    own = not con.in_transaction
+    if own:
+        con.execute("BEGIN IMMEDIATE")
+    try:
+        if con.execute("SELECT ready FROM list_tally_meta WHERE name='queue'").fetchone():
+            if own:
+                con.commit()
+            return
+        _rebuild_queue_tallies(con)
+        con.execute(
+            "INSERT INTO list_tally_meta(name, ready) VALUES('queue', 1) "
+            "ON CONFLICT(name) DO UPDATE SET ready = 1"
+        )
+        if own:
+            con.commit()
+    except Exception:
+        if own:
+            con.rollback()
+        raise
 
 
 def _missing_done_seals(con, keys: list[str]) -> list[str]:
@@ -602,65 +771,126 @@ def _live_done_map(con, start: datetime, end: datetime, *, inclusive_end: bool) 
     return found
 
 
-def _folded_done(con, span: str, start: datetime, end: datetime, grain: str, *, sealed: bool) -> tuple[list[dict], int, int, int, int]:
-    """Done series for the card. Closed hours come from seals; the open hour is live.
+def _covering_hour_keys(start: datetime, end: datetime) -> list[str]:
+    """Shanghai hours that overlap the window, including a clipped first or last hour."""
 
-    Queue depth is not in here. A missing seal is folded as that one hour, not the whole table.
+    cursor = hour_key(start)
+    last = hour_key(end)
+    keys: list[str] = []
+    while cursor <= last:
+        keys.append(cursor)
+        _begin, nxt = hour_bounds(cursor)
+        cursor = hour_key(nxt)
+        if keys and cursor == keys[-1]:
+            break
+    return keys
+
+
+def _outside_ranges(start: datetime, end: datetime) -> list[tuple[datetime, datetime, bool, bool, str]]:
+    """Parts of a maintained hour that sit outside the window.
+
+    A bucket stores the whole hour. The page still has to drop the slice before
+    the window opens, and the slice after now, without folding the hour again.
     """
 
-    slots = buckets(start, end, grain)
-    index = {_slot_key(slot, grain): slot for slot in slots}
-    hours: dict[str, tuple[int, int]] = {}
-    keys = closed_hour_keys(start, end)
-    if sealed:
-        present = _sealed_keys(con, keys)
-        stored = _read_done_hours(con, keys)
-        for key in keys:
-            if key in present:
-                hours[key] = stored.get(key, (0, 0))
-        missing = [key for key in keys if key not in present]
-    else:
-        missing = list(keys)
-    if missing:
-        start_at, _end_at = hour_bounds(missing[0])
-        _start_at, end_at = hour_bounds(missing[-1])
-        wanted = set(missing)
-        for slot_key, pair in _live_done_map(con, start_at, end_at, inclusive_end=False).items():
-            if slot_key not in wanted:
-                continue
-            hours[slot_key] = pair
-    prefix = partial_prefix(start, end)
-    if prefix:
-        for slot_key, pair in _live_done_map(con, prefix[0], prefix[1], inclusive_end=False).items():
-            tasks, chars = hours.get(slot_key, (0, 0))
-            hours[slot_key] = (tasks + pair[0], chars + pair[1])
-    tail = open_tail(start, end)
-    if tail:
-        for slot_key, pair in _live_done_map(con, tail[0], tail[1], inclusive_end=True).items():
-            tasks, chars = hours.get(slot_key, (0, 0))
-            hours[slot_key] = (tasks + pair[0], chars + pair[1])
-    task_counts = {slot: 0 for slot in slots}
-    char_counts = {slot: 0 for slot in slots}
+    start_u = as_utc(start)
+    end_u = as_utc(end)
+    ranges: list[tuple[datetime, datetime, bool, bool, str]] = []
+    begin, _hour_end = hour_bounds(hour_key(start_u))
+    if start_u > begin:
+        ranges.append((begin, start_u, True, False, "before"))
+    _open_begin, open_end = hour_bounds(hour_key(end_u))
+    if end_u < open_end:
+        ranges.append((end_u, open_end, False, False, "after"))
+    return ranges
+
+
+def _outside_done(con, start: datetime, end: datetime) -> tuple[dict[str, tuple[int, int]], tuple[int, int]]:
+    """How much of each hour bucket is outside the window, and how much of that is after now."""
+
+    ranges = _outside_ranges(start, end)
+    if not ranges:
+        return {}, (0, 0)
+    slot = _bucket_expr("q.finished_at", "hour")
+    parts: list[str] = []
+    params: list[str] = []
+    for lo, hi, lo_inc, hi_inc, kind in ranges:
+        left = ">=" if lo_inc else ">"
+        right = "<=" if hi_inc else "<"
+        parts.append(
+            f"""SELECT '{kind}' AS kind, {slot} AS bucket, COUNT(*) AS n,
+                       SUM(COALESCE(c.body_chars, 0)) AS chars
+                {_FROM}
+                WHERE q.state = 'done' AND q.finished_jd IS NOT NULL
+                  AND q.finished_jd {left} julianday(?) AND q.finished_jd {right} julianday(?)
+                GROUP BY 2"""
+        )
+        params.extend([lo.isoformat(), hi.isoformat()])
+    drop: dict[str, tuple[int, int]] = {}
+    future = (0, 0)
+    for kind, bucket, tasks, chars in _fetch(
+        con,
+        f"""SELECT kind, bucket, SUM(n), SUM(chars) FROM (
+                {' UNION ALL '.join(parts)}
+            ) GROUP BY 1, 2""",
+        params,
+    ):
+        key = str(bucket or "")
+        cut = (_num(tasks), _num(chars))
+        had = drop.get(key, (0, 0))
+        drop[key] = (had[0] + cut[0], had[1] + cut[1])
+        if kind == "after":
+            future = (future[0] + cut[0], future[1] + cut[1])
+    return drop, future
+
+
+def _done_buckets(con) -> dict[str, tuple[int, int]]:
+    return {
+        str(bucket): (_num(tasks), _num(chars))
+        for bucket, tasks, chars in _fetch(con, "SELECT bucket, tasks, chars FROM queue_done_bucket")
+    }
+
+
+def _account_done(con, span: str, start: datetime, end: datetime) -> tuple[dict[str, tuple[int, int]], int, int]:
+    """Hour totals inside the window, after clipping the edges off the maintained buckets."""
+
+    stored = _done_buckets(con)
+    hours = {key: stored.get(key, (0, 0)) for key in _covering_hour_keys(start, end)}
+    drop, future_in_hour = _outside_done(con, start, end)
+    for key, (cut_tasks, cut_chars) in drop.items():
+        if key not in hours:
+            continue
+        tasks, chars = hours[key]
+        hours[key] = (tasks - cut_tasks, chars - cut_chars)
     untimed_tasks = 0
     untimed_chars = 0
     if span == "all":
-        blank = _fetch(
-            con,
-            f"""SELECT COUNT(*), SUM(COALESCE(c.body_chars, 0))
-                {_FROM}
-                WHERE q.state = 'done' AND q.finished_jd IS NULL""",
-        )[0]
-        untimed_tasks += _num(blank[0])
-        untimed_chars += _num(blank[1])
-        future = _fetch(
-            con,
-            f"""SELECT COUNT(*), SUM(COALESCE(c.body_chars, 0))
-                {_FROM}
-                WHERE q.state = 'done' AND q.finished_jd IS NOT NULL AND q.finished_jd > julianday(?)""",
-            [end.isoformat()],
-        )[0]
-        untimed_tasks += _num(future[0])
-        untimed_chars += _num(future[1])
+        blank_tasks, blank_chars = stored.get("", (0, 0))
+        untimed_tasks += blank_tasks
+        untimed_chars += blank_chars
+        open_key = hour_key(end)
+        for key, (tasks, chars) in stored.items():
+            if key and key > open_key:
+                untimed_tasks += tasks
+                untimed_chars += chars
+        untimed_tasks += future_in_hour[0]
+        untimed_chars += future_in_hour[1]
+    return hours, untimed_tasks, untimed_chars
+
+
+def _folded_done(con, span: str, start: datetime, end: datetime, grain: str, *, sealed: bool) -> tuple[list[dict], int, int, int, int]:
+    """Done series from maintained hour buckets. The open edge is a bounded clip, not a rescan.
+
+    ``sealed`` is unused. Totals stay current when a row is written, so a missing
+    seal is not a reason to fold the queue again.
+    """
+
+    del sealed
+    slots = buckets(start, end, grain)
+    index = {_slot_key(slot, grain): slot for slot in slots}
+    hours, untimed_tasks, untimed_chars = _account_done(con, span, start, end)
+    task_counts = {slot: 0 for slot in slots}
+    char_counts = {slot: 0 for slot in slots}
     for key, (tasks, chars) in hours.items():
         if grain == "hour":
             slot = index.get(key)
@@ -711,8 +941,13 @@ def _closed_keys_for(span: str, moment: datetime) -> list[str]:
 
 
 def view(span: str = "24h", tab: str = "all", page: int = 1, now: datetime | None = None, *, sync: bool = True) -> dict:
-    """One consistent snapshot: aggregates for the line, one page of cards."""
+    """One consistent snapshot: aggregates for the line, one page of cards.
 
+    ``sync`` is retained for callers. Totals are already maintained, so this
+    read does not seal hours and does not scan the queue once per state.
+    """
+
+    del sync
     from rogmem.engine import db
 
     moment = now or datetime.now(timezone.utc)
@@ -723,24 +958,13 @@ def view(span: str = "24h", tab: str = "all", page: int = 1, now: datetime | Non
     end = moment.astimezone(timezone.utc)
     con = db()
     own = not con.in_transaction
-    seal_keys: list[str] = []
     if own:
-        earliest = _earliest(con) if chosen_span == "all" else None
-        start, _grain = span_bounds(chosen_span, moment, earliest)
-        seal_keys = closed_hour_keys(start, end)
-        if con.in_transaction:
-            con.rollback()
-        if sync:
-            ensure_done_seals(con, seal_keys)
-            seal_keys = []
-        if con.in_transaction:
-            con.rollback()
         con.execute("BEGIN")
     try:
         earliest = _earliest(con) if chosen_span == "all" else None
         start, grain = span_bounds(chosen_span, moment, earliest)
-        # Live depth only. Done totals come from seals + open tail, not a second
-        # full scan of finished history on the request path.
+        # Live depth is four maintained buckets. Done hours are maintained too;
+        # only the clipped edge of the window is still read from the queue.
         totals = _live_line_totals(con)
         series, untimed_tasks, untimed_chars, done_tasks, done_chars = _folded_done(
             con, chosen_span, start, end, grain, sealed=own
@@ -778,9 +1002,6 @@ def view(span: str = "24h", tab: str = "all", page: int = 1, now: datetime | Non
     finally:
         if own:
             con.rollback()
-    if seal_keys:
-        # Seal after the read commits so the page and the writer do not meet.
-        _schedule_done_seals(seal_keys)
     page_rows = [_public_row(row, moment) for row in raw_rows]
     return {
         "span": chosen_span,
