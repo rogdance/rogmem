@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import urllib.parse
+
+import pytest
+
 from rogmem.crystal_store import CrystalStore, ThinCrystal
 from rogmem.ui import crystal_page
 
@@ -112,7 +116,146 @@ def _detail() -> dict:
     }
 
 
-def test_nav_search_controls_sit_in_the_title_row():
+def _serve(html: str):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = html.encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/html; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = __import__("threading").Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+_SEARCH_STUB = """
+window.fetch = function (url) {
+  var target = String(url);
+  if (target.indexOf("/admin/api/crystals/search") >= 0) {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: function () {
+        return Promise.resolve({items: [{id: "hit-1", name: "灯塔", excerpt: "一段摘录"}]});
+      }
+    });
+  }
+  if (target.indexOf("/admin/api/graph") >= 0) {
+    return Promise.resolve({ok: true, status: 200, json: function () { return Promise.resolve({nodes: [], edges: []}); }});
+  }
+  return Promise.resolve({ok: true, status: 200, json: function () { return Promise.resolve({}); }});
+};
+"""
+
+
+def test_cancel_keeps_the_page_that_was_open_and_results_keep_their_id():
+    """Cancel returns to the same view. A result link carries that page and a stable id."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    html = crystal_page(_detail(), [], [{"id": "c1", "name": "云岚甲"}], "", "active", view="graph")
+    server = _serve(html)
+    host, port = server.server_address
+    try:
+        with playwright.sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.add_init_script(_SEARCH_STUB)
+            page.goto(f"http://{host}:{port}/admin/crystals/c1?view=graph", wait_until="domcontentloaded")
+            assert page.locator("#graph").count() == 1
+            page.click("#crystal-nav-search")
+            page.fill("#crystal-nav-q", "灯塔")
+            page.locator("#crystal-nav-find button[type=submit]").click()
+            page.wait_for_selector(".nav-hits a")
+            href = page.locator(".nav-hits a").get_attribute("href") or ""
+            assert "/admin/crystals/hit-1" in href
+            assert "view=graph" in href or "view%3Dgraph" in href
+            assert page.locator("#graph").count() == 1
+            page.click("#crystal-nav-cancel")
+            page.wait_for_function("() => !document.querySelector('.nav-hits')")
+            assert page.locator("#graph").count() == 1
+            assert "view=graph" in page.url
+            assert page.url.rstrip("/").endswith("/admin/crystals/c1") or "/admin/crystals/c1?" in page.url
+            browser.close()
+    finally:
+        server.shutdown()
+
+
+def test_back_returns_to_the_result_list_and_cancel_returns_to_the_previous_page():
+    playwright = pytest.importorskip("playwright.sync_api")
+    detail = _detail()
+    detail["id"] = "hit-1"
+    detail["name"] = "灯塔"
+    html = crystal_page(detail, [], [{"id": "hit-1", "name": "灯塔"}], "", "active", view="graph")
+    server = _serve(html)
+    host, port = server.server_address
+    origin = "/admin/crystals/c1?view=graph"
+    try:
+        with playwright.sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.add_init_script(
+                _SEARCH_STUB
+                + """
+                try {
+                  sessionStorage.setItem("rogmem-crystal-nav-search", JSON.stringify({
+                    q: "灯塔",
+                    from: "/admin/crystals/c1?view=graph",
+                    items: [{id: "hit-1", name: "灯塔", excerpt: "一段摘录"}],
+                    view: "detail"
+                  }));
+                } catch (err) {}
+                """
+            )
+            quoted = urllib.parse.quote(origin, safe="")
+            page.goto(
+                f"http://{host}:{port}/admin/crystals/hit-1?q={urllib.parse.quote('灯塔')}&from={quoted}",
+                wait_until="domcontentloaded",
+            )
+            page.wait_for_selector("#crystal-search-back:not([hidden])")
+            page.click("#crystal-search-back")
+            page.wait_for_selector(".nav-hits a")
+            assert "一段摘录" in (page.locator(".nav-hits").inner_text() or "")
+            assert "/admin/crystals/hit-1" in (page.locator(".nav-hits a").get_attribute("href") or "")
+            assert page.locator("#graph").count() == 1
+            page.click("#crystal-nav-cancel")
+            page.wait_for_url("**/admin/crystals/c1?view=graph")
+            browser.close()
+    finally:
+        server.shutdown()
+
+
+def test_cancel_does_not_follow_a_return_address_outside_the_console():
+    playwright = pytest.importorskip("playwright.sync_api")
+    detail = _detail()
+    detail["id"] = "hit-1"
+    detail["name"] = "灯塔"
+    html = crystal_page(detail, [], [{"id": "hit-1", "name": "灯塔"}], "", "active")
+    server = _serve(html)
+    host, port = server.server_address
+    try:
+        with playwright.sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.add_init_script(_SEARCH_STUB)
+            page.goto(
+                f"http://{host}:{port}/admin/crystals/hit-1?q={urllib.parse.quote('灯塔')}&from=https://evil.example/phish",
+                wait_until="domcontentloaded",
+            )
+            page.click("#crystal-nav-cancel")
+            page.wait_for_function("() => location.search.indexOf('evil.example') < 0")
+            assert page.url.startswith(f"http://{host}:{port}/admin/crystals/hit-1")
+            assert "evil.example" not in page.url
+            browser.close()
+    finally:
+        server.shutdown()
     html = crystal_page(_detail(), [], [{"id": "c1", "name": "云岚甲"}], "", "active")
     head = html.split("class='nav-head'", 1)[1].split("id='crystal-nav-body'", 1)[0]
     assert head.index("结晶导航") < head.index("id='crystal-nav-search'") < head.index("id='crystal-nav-fold'")

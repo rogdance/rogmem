@@ -27,6 +27,8 @@ mcp = FastMCP("rogmem", stateless_http=True, json_response=True, host="0.0.0.0")
 # Core and the door check do not use the default pool. A stuck opening read must not be what /healthz waits on.
 _TOOL_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="rogmem-tool")
 _GATE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="rogmem-gate")
+# One library-wide layout. It stays off the shared pool that reads every other admin page.
+_GRAPH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rogmem-graph")
 _CORE_DEADLINE = 8
 _COOKIE = "rogmem_admin"
 CURRENT = contextvars.ContextVar("agent", default=None)
@@ -1101,11 +1103,22 @@ async def admin_graph(request: Request) -> Response:
     return HTMLResponse(_graph_document())
 
 
+def _run_graph() -> dict:
+    failed = True
+    try:
+        payload = engine.graph()
+        failed = False
+        return payload
+    finally:
+        engine.settle_thread_transaction("read:graph", failed=failed)
+
+
 @mcp.custom_route("/admin/api/graph", methods=["GET"])
 async def admin_graph_api(request: Request) -> Response:
     if not _admin_ok(request):
         return JSONResponse({"error": "未登录"}, status_code=401)
-    return JSONResponse(await asyncio.to_thread(engine.graph))
+    loop = asyncio.get_running_loop()
+    return JSONResponse(await loop.run_in_executor(_GRAPH_POOL, _run_graph))
 
 
 def _log_page(request: Request) -> Response:

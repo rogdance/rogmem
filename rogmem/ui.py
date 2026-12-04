@@ -1648,6 +1648,8 @@ body.reader-screen main.reader {{ display: flex; flex-direction: column; flex: 1
 .reader-sheet .wiki, .reader-sheet .wiki.solo {{ grid-template-columns: calc(252px + var(--page-pad)) minmax(0, 1fr); }}
 .reader-sheet .wiki-article, .reader-sheet .wiki-side {{ min-height: 0; height: 100%; max-height: none; position: static; }}
 .reader-sheet .wiki-main {{ display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; padding-top: var(--page-pad); padding-left: var(--page-pad); }}
+.reader-sheet .wiki-main {{ position: relative; }}
+#crystal-search-results:not([hidden]) {{ position: absolute; inset: 0; z-index: 4; overflow: auto; background: var(--bg); padding: 0 0 72px; }}
 .reader-sheet .wiki-main > .wiki-article {{ flex: 1 1 auto; height: auto; min-height: 0; }}
 html:not(.nav-collapsed) .reader-sheet .wiki-side {{ padding-left: calc(12px + var(--page-pad)); }}
 html.nav-collapsed .reader-sheet .wiki-main {{ padding-left: var(--page-pad); }}
@@ -4722,6 +4724,7 @@ try {
 
 _NAV_SEARCH_SCRIPT = """<script>
 (function () {
+  function boot() {
   var wait = 300;
   var key = "rogmem-crystal-nav-search";
   var head = document.querySelector(".nav-head");
@@ -4729,18 +4732,32 @@ _NAV_SEARCH_SCRIPT = """<script>
   var input = document.getElementById("crystal-nav-q");
   var openBtn = document.getElementById("crystal-nav-search");
   var cancelBtn = document.getElementById("crystal-nav-cancel");
-  var nav = document.getElementById("crystal-nav");
   var main = document.querySelector(".wiki-main");
-  var entry = main ? main.querySelector(".entry-head") : null;
   var article = main ? main.querySelector(".wiki-article") : null;
+  var results = document.getElementById("crystal-search-results");
   var back = document.getElementById("crystal-search-back");
-  if (!head || !find || !input || !article) return;
-  var current = nav ? (nav.getAttribute("data-current") || "") : "";
+  if (!head || !find || !input || !article || !results) return;
   var params = new URLSearchParams(location.search);
-  var origin = params.get("from") || current;
+  function here() {
+    var keep = new URLSearchParams(location.search);
+    keep.delete("q");
+    keep.delete("from");
+    var search = keep.toString();
+    return location.pathname + (search ? "?" + search : "");
+  }
+  // 返回地址只能是本控制台的一篇。别的地址当没写，取消就留在正在看的这一篇。
+  function pageAddress(raw) {
+    if (!raw || raw.charAt(0) !== "/" || raw.indexOf("//") === 0 || raw.indexOf("\\\\") >= 0) return "";
+    try {
+      var next = new URL(raw, location.origin);
+      if (next.origin !== location.origin) return "";
+      if (next.pathname !== "/admin/crystals" && next.pathname.indexOf("/admin/crystals/") !== 0) return "";
+      return next.pathname + next.search;
+    } catch (e) { return ""; }
+  }
+  var returnTo = pageAddress(params.get("from")) || here();
   var timer = 0;
   var ticket = 0;
-  var saved = null;
 
   function read() {
     try { return JSON.parse(sessionStorage.getItem(key) || "null"); } catch (e) { return null; }
@@ -4753,30 +4770,25 @@ _NAV_SEARCH_SCRIPT = """<script>
   }
   function openFind() { head.classList.add("is-search"); input.focus(); }
   function closeFind() { head.classList.remove("is-search"); }
-  function remember() {
-    if (saved) return;
-    article.querySelectorAll("textarea, input").forEach(function (field) {
-      if (field.tagName === "TEXTAREA") field.textContent = field.value;
-      else field.setAttribute("value", field.value);
-    });
-    saved = { entry: entry ? entry.hidden : false, html: article.innerHTML };
+  function hideResults() {
+    results.hidden = true;
+    results.replaceChildren();
   }
-  function restore() {
-    if (!saved) return;
-    article.innerHTML = saved.html;
-    if (entry) entry.hidden = saved.entry;
-    saved = null;
+  function samePlace(url) {
+    try {
+      var next = new URL(url, location.origin);
+      return next.pathname === location.pathname && next.search === location.search;
+    } catch (e) { return false; }
   }
   function render(items) {
-    remember();
-    if (entry) entry.hidden = true;
     if (back) back.hidden = true;
-    article.replaceChildren();
+    results.hidden = false;
+    results.replaceChildren();
     if (!items || !items.length) {
       var empty = document.createElement("p");
       empty.className = "muted";
       empty.textContent = "没有找到结晶。";
-      article.appendChild(empty);
+      results.appendChild(empty);
       return;
     }
     var q = input.value.trim();
@@ -4785,9 +4797,10 @@ _NAV_SEARCH_SCRIPT = """<script>
     items.forEach(function (item) {
       if (!item || !item.id) return;
       var link = document.createElement("a");
-      link.href = "/admin/crystals/" + encodeURIComponent(item.id)
-        + "?q=" + encodeURIComponent(q)
-        + "&from=" + encodeURIComponent(origin || current);
+      var query = new URLSearchParams();
+      query.set("q", q);
+      query.set("from", returnTo);
+      link.href = "/admin/crystals/" + encodeURIComponent(item.id) + "?" + query.toString();
       var name = document.createElement("b");
       name.textContent = item.name || "";
       var excerpt = document.createElement("span");
@@ -4799,11 +4812,12 @@ _NAV_SEARCH_SCRIPT = """<script>
     list.addEventListener("click", function () {
       var state = read() || {};
       state.q = input.value.trim();
-      state.from = origin || current;
+      state.from = returnTo;
+      state.items = items;
       state.view = "detail";
       write(state);
     });
-    article.appendChild(list);
+    results.appendChild(list);
   }
   function run(raw) {
     var text = (raw || "").trim();
@@ -4815,14 +4829,11 @@ _NAV_SEARCH_SCRIPT = """<script>
     }).then(function (data) {
       if (mine !== ticket) return;
       var items = data.items || [];
-      write({ q: text, from: origin || current, items: items, view: "results" });
+      write({ q: text, from: returnTo, items: items, view: "results" });
       render(items);
     }).catch(function () {});
   }
-  if (openBtn) openBtn.addEventListener("click", function () {
-    origin = params.get("from") || current;
-    openFind();
-  });
+  if (openBtn) openBtn.addEventListener("click", openFind);
   input.addEventListener("input", function () {
     window.clearTimeout(timer);
     var text = input.value.trim();
@@ -4838,23 +4849,11 @@ _NAV_SEARCH_SCRIPT = """<script>
     window.clearTimeout(timer);
     ticket += 1;
     clear();
-    var target = origin || current;
-    var home = "/admin/crystals/" + encodeURIComponent(target || current);
-    var graph = saved && saved.html.indexOf('id="graph"') >= 0;
-    if (!saved && target === current) {
-      closeFind();
-      input.value = "";
-      if (back) back.hidden = true;
-      return;
-    }
-    if (!saved || target !== current || graph) {
-      location.href = home;
-      return;
-    }
+    hideResults();
     closeFind();
     input.value = "";
-    restore();
     if (back) back.hidden = true;
+    if (returnTo && !samePlace(returnTo)) location.href = returnTo;
   }
   if (cancelBtn) cancelBtn.addEventListener("click", leave);
   if (back) back.addEventListener("click", function () {
@@ -4880,6 +4879,9 @@ _NAV_SEARCH_SCRIPT = """<script>
       back.hidden = false;
     }
   }
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+  else boot();
 })();
 </script>"""
 
@@ -5242,7 +5244,7 @@ def crystal_page(
         shell = "wiki solo"
     body = f"""{_NAV_FOLD_BOOT}<div class='reader-sheet'><div class='{shell}'>
 <aside class='wiki-side'>{nav_html}</aside>
-<div class='wiki-main'>{head}<article class='wiki-article'>{middle}</article></div>
+<div class='wiki-main'>{head}<div id='crystal-search-results' hidden></div><article class='wiki-article'>{middle}</article></div>
 {side}
 </div></div>"""
     return page(detail["name"], "crystals", body, reader=True)
@@ -7897,21 +7899,13 @@ _AUDIO_JS = """<script>
   document.addEventListener("pointerdown", unlock, {passive: true});
   document.addEventListener("keydown", unlock);
   document.addEventListener("touchstart", unlock, {passive: true});
-  function persist() {
-    var want = playing ? "1" : "0";
-    if (toggle) toggle.setAttribute("data-bgm", want);
-    fetch("/admin/api/settings/basic", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({bgm: want})
-    }).then(function (response) {
-      if (response.status === 401) location = "/admin/login";
-    }).catch(function () {});
-  }
-  if (toggle) toggle.addEventListener("click", function () {
-    playing = !playing;
-    persist();
-    if (playing) {
+  var confirmed = playing;
+  var desired = playing;
+  var sending = false;
+  function showBgm(on) {
+    playing = on;
+    if (toggle) toggle.setAttribute("data-bgm", on ? "1" : "0");
+    if (on) {
       mutedForAutoplay = false;
       blocked = false;
       if (bgm) { bgm.muted = false; bgm.volume = VOLUME; }
@@ -7921,6 +7915,38 @@ _AUDIO_JS = """<script>
       setState("paused");
     }
     paint();
+  }
+  function flushBgm() {
+    if (sending || desired === confirmed) return;
+    sending = true;
+    var sent = desired;
+    fetch("/admin/api/settings/basic", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({bgm: sent ? "1" : "0"})
+    }).then(function (response) {
+      if (response.status === 401) { location = "/admin/login"; return null; }
+      if (!response.ok) throw new Error("bgm");
+      return response.json();
+    }).then(function (data) {
+      sending = false;
+      if (!data) return;
+      var saved = !!(data.config && String(data.config.bgm) === "1");
+      confirmed = saved;
+      if (desired !== sent) { flushBgm(); return; }
+      desired = saved;
+      showBgm(saved);
+    }).catch(function () {
+      sending = false;
+      if (desired !== sent) { flushBgm(); return; }
+      desired = confirmed;
+      showBgm(confirmed);
+    });
+  }
+  if (toggle) toggle.addEventListener("click", function () {
+    desired = !desired;
+    showBgm(desired);
+    flushBgm();
   });
   if (toggle) toggle.setAttribute("data-state", state);
   paint();
