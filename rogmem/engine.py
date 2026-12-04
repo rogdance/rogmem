@@ -669,6 +669,7 @@ def connect(data: Path, scan: Path) -> None:
     from rogmem.queue_board import install_done_seals
 
     install_done_seals(con)
+    install_source_tallies(con)
     con.execute(
         """CREATE INDEX IF NOT EXISTS queue_other_state ON queue(id)
            WHERE state NOT IN ('queued', 'leased', 'failed', 'done')"""
@@ -13670,6 +13671,107 @@ def _sources_where(
     return " AND ".join(where), args
 
 
+def _source_tab_sql(column: str) -> str:
+    return f"CASE WHEN IFNULL({column}, '') = 'file' THEN 'file' ELSE 'session' END"
+
+
+def install_source_tallies(con) -> None:
+    """Keep one count per list tab. An unfiltered page reads it instead of counting rows.
+
+    Triggers are created once, for the same reason the queue totals are: recreating
+    them on a live database takes the write lock. The first call fills the counts
+    from the rows already stored.
+    """
+
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS list_tally_meta (
+             name TEXT PRIMARY KEY,
+             ready INTEGER NOT NULL
+           )"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS source_tab_tally (
+             tab TEXT PRIMARY KEY,
+             n INTEGER NOT NULL
+           )"""
+    )
+    if not con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='source_tab_insert'"
+    ).fetchone():
+        tab_new = _source_tab_sql("NEW.kind")
+        tab_old = _source_tab_sql("OLD.kind")
+        for name in ("source_tab_insert", "source_tab_delete", "source_tab_kind"):
+            con.execute(f"DROP TRIGGER IF EXISTS {name}")
+        con.execute(
+            f"""CREATE TRIGGER source_tab_insert
+                AFTER INSERT ON sources
+                BEGIN
+                  INSERT INTO source_tab_tally(tab, n) VALUES ({tab_new}, 1)
+                  ON CONFLICT(tab) DO UPDATE SET n = n + 1;
+                END"""
+        )
+        con.execute(
+            f"""CREATE TRIGGER source_tab_delete
+                AFTER DELETE ON sources
+                BEGIN
+                  UPDATE source_tab_tally SET n = n - 1 WHERE tab = {tab_old};
+                END"""
+        )
+        con.execute(
+            f"""CREATE TRIGGER source_tab_kind
+                AFTER UPDATE OF kind ON sources
+                WHEN {tab_old} != {tab_new}
+                BEGIN
+                  UPDATE source_tab_tally SET n = n - 1 WHERE tab = {tab_old};
+                  INSERT INTO source_tab_tally(tab, n) VALUES ({tab_new}, 1)
+                  ON CONFLICT(tab) DO UPDATE SET n = n + 1;
+                END"""
+        )
+    if con.execute("SELECT ready FROM list_tally_meta WHERE name='sources'").fetchone():
+        return
+    own = not con.in_transaction
+    if own:
+        con.execute("BEGIN IMMEDIATE")
+    try:
+        if con.execute("SELECT ready FROM list_tally_meta WHERE name='sources'").fetchone():
+            if own:
+                con.commit()
+            return
+        con.execute("DELETE FROM source_tab_tally")
+        con.execute(
+            f"""INSERT INTO source_tab_tally(tab, n)
+                SELECT {_source_tab_sql("kind")}, COUNT(*) FROM sources GROUP BY 1"""
+        )
+        con.execute(
+            "INSERT INTO list_tally_meta(name, ready) VALUES('sources', 1) "
+            "ON CONFLICT(name) DO UPDATE SET ready = 1"
+        )
+        if own:
+            con.commit()
+    except Exception:
+        if own:
+            con.rollback()
+        raise
+
+
+def _source_tab_total(tab: str) -> int:
+    key = "file" if tab == "file" else "session"
+    row = db().execute("SELECT n FROM source_tab_tally WHERE tab=?", (key,)).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def _sources_unfiltered(query: str, kind: str, device: str, agent: str, project: str, session: str, turn: str) -> bool:
+    return not any(str(item or "").strip() for item in (query, kind, device, agent, project, session, turn))
+
+
+def _sources_total(tab: str, query: str, kind: str, device: str, agent: str, project: str, session: str, turn: str, clause: str, args: list) -> int:
+    """Unfiltered tabs read the maintained count. A real filter still counts once."""
+
+    if _sources_unfiltered(query, kind, device, agent, project, session, turn):
+        return _source_tab_total(tab)
+    return int(db().execute(f"SELECT COUNT(*) AS n FROM {_NAMED_SOURCES} WHERE {clause}", args).fetchone()["n"])
+
+
 def list_sources(
     tab: str = "session",
     query: str = "",
@@ -13703,7 +13805,7 @@ def list_sources(
         chosen = ids[offset : offset + LIST_PAGE]
         rows = _source_page(columns, chosen)
     else:
-        total = int(db().execute(f"SELECT COUNT(*) AS n {joined}", args).fetchone()["n"])
+        total = _sources_total(tab, query, kind, device, agent, project, session, turn, clause, args)
         current, pages, offset = _page_bounds(page, total, LIST_PAGE)
         chosen = [
             row["id"]
@@ -13741,8 +13843,9 @@ def source_latest_probe(
     """The top of the list, read cheaply, so a drawn page can tell if anything landed.
 
     Takes the list's own filters, so a row it would hide can never raise the flag. The
-    newest row comes off ``sources_ingested`` and no body is read — the count is the only
-    scan. ``marker`` is empty when the filtered list is empty.
+    newest row comes off ``sources_ingested`` and no body is read. An unfiltered total
+    is the maintained tab count; a real filter counts once. ``marker`` is empty when
+    the filtered list is empty.
     """
     clause, args = _sources_where(tab, query, kind, device, agent, project, session, turn)
     joined = f"FROM {_NAMED_SOURCES} WHERE {clause}"
@@ -13750,7 +13853,7 @@ def source_latest_probe(
         f"SELECT s.id AS id, s.ingested_at AS ingested_at {joined} ORDER BY {_SOURCES_ORDER} LIMIT 1",
         args,
     ).fetchone()
-    total = int(db().execute(f"SELECT COUNT(*) AS n {joined}", args).fetchone()["n"])
+    total = _sources_total(tab, query, kind, device, agent, project, session, turn, clause, args)
     marker = f"{top['ingested_at']}|{top['id']}" if top else ""
     return {"marker": marker, "total": total}
 
@@ -13818,25 +13921,25 @@ def attach_distill_costs(rows: list[dict]) -> None:
 
 
 def source_facets(tab: str) -> dict:
+    """Filter values for one tab, from a single pass over that tab."""
+
     where = "s.kind='file'" if tab == "file" else "s.kind!='file'"
-
-    def uniq(expression: str) -> list[str]:
-        found = db().execute(
-            f"""SELECT DISTINCT {expression} AS value FROM {_NAMED_SOURCES}
-                WHERE {where} AND IFNULL({expression}, '') != ''"""
-        ).fetchall()
-        return sorted(row["value"] for row in found)
-
-    pairs = db().execute(
-        f"SELECT DISTINCT s.kind AS kind, s.status AS status FROM {_NAMED_SOURCES} WHERE {where} AND IFNULL(s.status, '') != ''"
+    rows = db().execute(
+        f"""SELECT IFNULL(s.kind, '') AS kind,
+                   IFNULL({_SHOWN_DEVICE}, '') AS device,
+                   IFNULL({_SHOWN_AGENT}, '') AS agent,
+                   IFNULL(s.project_ref, '') AS project,
+                   IFNULL(s.status, '') AS status
+            FROM {_NAMED_SOURCES}
+            WHERE {where}
+            GROUP BY 1, 2, 3, 4, 5"""
     ).fetchall()
-    statuses = sorted({display_status(row["kind"], row["status"]) for row in pairs})
     return {
-        "kinds": uniq("kind"),
-        "devices": uniq(_SHOWN_DEVICE),
-        "agents": uniq(_SHOWN_AGENT),
-        "projects": uniq("s.project_ref"),
-        "statuses": statuses,
+        "kinds": sorted({row["kind"] for row in rows if row["kind"]}),
+        "devices": sorted({row["device"] for row in rows if row["device"]}),
+        "agents": sorted({row["agent"] for row in rows if row["agent"]}),
+        "projects": sorted({row["project"] for row in rows if row["project"]}),
+        "statuses": sorted({display_status(row["kind"], row["status"]) for row in rows if row["status"]}),
     }
 
 
