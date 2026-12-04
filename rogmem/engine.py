@@ -16097,6 +16097,8 @@ _PLANE_LOCK = threading.Lock()
 _PLANE_KEY: bytes | None = None
 _PLANE_KNOWN: tuple = ()
 _PLANE_POINTS: list = []
+# The solve already running for this process. A second reader of the same library waits.
+_PLANE_FLIGHT: threading.Event | None = None
 
 
 def _place_rows(count: int, known: tuple, points: list) -> list:
@@ -16113,11 +16115,12 @@ def _vector_plane(vectors: list) -> list:
     ``None`` where a page has no vector. The shapes are not the point here — only which pages
     land on the same side of the ball.
 
-    Two directions of an n×d matrix are the top two eigenvectors of its n×n Gram matrix. n is
-    the number of pages and d is the vector width, so the small problem is the one to solve —
-    the answer is the same. The directions are also worth keeping: the ball is redrawn on
-    every read, and the vectors only change when the library does. The key carries which rows
-    were solved, because the same rows answer a longer page list too.
+    Two directions of an n×d matrix are the top two eigenvectors of its smaller Gram.
+    That is the n×n Gram while there are fewer pages than the width, and the d×d Gram
+    once the library outgrows a page vector. The answer is the same; the large one is
+    not solved. The directions are worth keeping: the ball is redrawn on every read,
+    and the vectors only change when the library does. One reader solves them. The key
+    carries which rows were solved, because the same rows answer a longer page list too.
     """
     known = [i for i, vec in enumerate(vectors) if vec]
     if len(known) < 3:
@@ -16133,25 +16136,53 @@ def _vector_plane(vectors: list) -> list:
     except Exception:
         return [None] * len(vectors)
     marker = tuple(known)
-    global _PLANE_KEY, _PLANE_KNOWN, _PLANE_POINTS
+    global _PLANE_KEY, _PLANE_KNOWN, _PLANE_POINTS, _PLANE_FLIGHT
     with _PLANE_LOCK:
         if digest == _PLANE_KEY and marker == _PLANE_KNOWN:
             return _place_rows(len(vectors), marker, _PLANE_POINTS)
+        flight = _PLANE_FLIGHT
+        if flight is None:
+            flight = threading.Event()
+            _PLANE_FLIGHT = flight
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        flight.wait()
+        with _PLANE_LOCK:
+            if digest == _PLANE_KEY and marker == _PLANE_KNOWN:
+                return _place_rows(len(vectors), marker, _PLANE_POINTS)
     try:
         centred = matrix - matrix.mean(axis=0)
-        values, axes = np.linalg.eigh(centred @ centred.T)
-        order = np.argsort(values)[::-1][:2]
-        points = axes[:, order] * np.sqrt(np.maximum(values[order], 0.0))
+        n_rows, width = centred.shape
+        if n_rows <= width:
+            values, axes = np.linalg.eigh(centred @ centred.T)
+            order = np.argsort(values)[::-1][:2]
+            points = axes[:, order] * np.sqrt(np.maximum(values[order], 0.0))
+        else:
+            values, axes = np.linalg.eigh(centred.T @ centred)
+            order = np.argsort(values)[::-1][:2]
+            points = centred @ axes[:, order]
+        if points.ndim == 1:
+            points = points.reshape(-1, 1)
+        if points.shape[1] == 1:
+            points = np.pad(points, ((0, 0), (0, 1)))
         scale = np.abs(points).max(axis=0)
         scale[scale == 0] = 1.0
         points = points / scale
+        rows = [(float(points[row, 0]), float(points[row, 1])) for row in range(len(marker))]
     except Exception:
-        return [None] * len(vectors)
-    rows = [(float(points[row, 0]), float(points[row, 1])) for row in range(len(marker))]
+        rows = None
     with _PLANE_LOCK:
-        _PLANE_KEY = digest
-        _PLANE_KNOWN = marker
-        _PLANE_POINTS = rows
+        if rows is not None:
+            _PLANE_KEY = digest
+            _PLANE_KNOWN = marker
+            _PLANE_POINTS = rows
+        if owner and _PLANE_FLIGHT is flight:
+            _PLANE_FLIGHT = None
+            flight.set()
+    if rows is None:
+        return [None] * len(vectors)
     return _place_rows(len(vectors), marker, rows)
 
 

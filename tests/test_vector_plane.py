@@ -1,12 +1,15 @@
 """The ball's two directions come from the small matrix, and only once.
 
-The graph is redrawn on every read. Solving a 155×1024 singular value problem to get two
-directions cost seconds per request, on the same GIL as the distill pipeline. The two
-directions of an n×d matrix are the top two eigenvectors of its n×n Gram matrix — the same
-answer from the smaller problem.
+The graph is redrawn on every read. The two directions of an n×d matrix are the top two
+eigenvectors of its smaller Gram — n×n while pages are fewer than the width, d×d once the
+library outgrows a page vector. One reader solves that. The next reader of the same library
+reuses it.
 """
 
 from __future__ import annotations
+
+import threading
+import time
 
 import numpy as np
 
@@ -94,3 +97,72 @@ def test_pages_without_a_vector_get_no_plane(monkeypatch):
     monkeypatch.setattr(engine, "_PLANE_KEY", None)
     assert engine._vector_plane([None, None, None, None]) == [None, None, None, None]
     assert engine._vector_plane([None, [0.0], None, [0.0]]) == [None, None, None, None]
+
+
+def _shapes_seen(monkeypatch, vectors):
+    seen: list[tuple[int, ...]] = []
+    real = np.linalg.eigh
+    monkeypatch.setattr(engine, "_PLANE_KEY", None)
+    if hasattr(engine, "_PLANE_FLIGHT"):
+        monkeypatch.setattr(engine, "_PLANE_FLIGHT", None)
+
+    def counted(matrix, *args, **kwargs):
+        seen.append(tuple(matrix.shape))
+        return real(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(np.linalg, "eigh", counted)
+    plane = engine._vector_plane(vectors)
+    reference = _reference(vectors)
+    got = np.array([pair for pair in plane], dtype=float)
+    assert np.allclose(np.abs(got), np.abs(reference), atol=1e-5)
+    return seen
+
+
+def test_pages_past_the_width_solve_the_width(monkeypatch):
+    """Once pages outnumber the width, the width Gram is the small problem."""
+    assert _shapes_seen(monkeypatch, _vectors(count=40, width=6)) == [(6, 6)]
+
+
+def test_fewer_pages_than_the_width_solve_the_page_gram(monkeypatch):
+    assert _shapes_seen(monkeypatch, _vectors(count=5, width=16)) == [(5, 5)]
+
+
+def test_two_readers_share_one_solve(monkeypatch):
+    vectors = _vectors(count=24, width=5)
+    monkeypatch.setattr(engine, "_PLANE_KEY", None)
+    if hasattr(engine, "_PLANE_FLIGHT"):
+        monkeypatch.setattr(engine, "_PLANE_FLIGHT", None)
+    real = np.linalg.eigh
+    state = {"calls": 0, "peak": 0, "inside": 0}
+    guard = threading.Lock()
+
+    def counted(matrix, *args, **kwargs):
+        with guard:
+            state["calls"] += 1
+            state["inside"] += 1
+            state["peak"] = max(state["peak"], state["inside"])
+        try:
+            time.sleep(0.2)
+            return real(matrix, *args, **kwargs)
+        finally:
+            with guard:
+                state["inside"] -= 1
+
+    monkeypatch.setattr(np.linalg, "eigh", counted)
+    errors: list[BaseException] = []
+
+    def read():
+        try:
+            engine._vector_plane(vectors)
+        except BaseException as exc:  # noqa: BLE001 - surface it in the parent
+            errors.append(exc)
+
+    threads = [threading.Thread(target=read) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=3)
+    assert not errors
+    assert all(not thread.is_alive() for thread in threads)
+    assert state["calls"] == 1
+    assert state["peak"] == 1
