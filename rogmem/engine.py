@@ -16164,6 +16164,39 @@ def _place_rows(count: int, known: tuple, points: list) -> list:
     return out
 
 
+def _plane_digest(vectors: list, known: list, width: int) -> bytes:
+    """Identity of the rows that would be solved, without allocating the page matrix."""
+    buf = np.empty(width, dtype=np.float64)
+    digest = hashlib.blake2b(digest_size=16)
+    for index in known:
+        buf[:] = vectors[index][:width]
+        digest.update(buf.tobytes())
+    return digest.digest()
+
+
+def _solve_plane(vectors: list, known: list, width: int) -> list:
+    """Top two directions of the smaller Gram. The page matrix exists only here."""
+    matrix = np.array([vectors[index][:width] for index in known], dtype=float)
+    centred = matrix - matrix.mean(axis=0)
+    n_rows, wide = centred.shape
+    if n_rows <= wide:
+        values, axes = np.linalg.eigh(centred @ centred.T)
+        order = np.argsort(values)[::-1][:2]
+        points = axes[:, order] * np.sqrt(np.maximum(values[order], 0.0))
+    else:
+        values, axes = np.linalg.eigh(centred.T @ centred)
+        order = np.argsort(values)[::-1][:2]
+        points = centred @ axes[:, order]
+    if points.ndim == 1:
+        points = points.reshape(-1, 1)
+    if points.shape[1] == 1:
+        points = np.pad(points, ((0, 0), (0, 1)))
+    scale = np.abs(points).max(axis=0)
+    scale[scale == 0] = 1.0
+    points = points / scale
+    return [(float(points[row, 0]), float(points[row, 1])) for row in range(len(known))]
+
+
 def _vector_plane(vectors: list) -> list:
     """Two principal directions of the page vectors, squashed to the unit square.
 
@@ -16174,71 +16207,52 @@ def _vector_plane(vectors: list) -> list:
     That is the n×n Gram while there are fewer pages than the width, and the d×d Gram
     once the library outgrows a page vector. The answer is the same; the large one is
     not solved. The directions are worth keeping: the ball is redrawn on every read,
-    and the vectors only change when the library does. One reader solves them. The key
-    carries which rows were solved, because the same rows answer a longer page list too.
+    and the vectors only change when the library does. One reader solves them. Everyone
+    else waits for that result, and a solve that dies releases them instead of leaving
+    the next read stuck behind it. The key carries which rows were solved, because the
+    same rows answer a longer page list too.
     """
     known = [i for i, vec in enumerate(vectors) if vec]
     if len(known) < 3:
         return [None] * len(vectors)
     try:
-        import hashlib
-
-        import numpy as np
-
         width = min(len(vectors[i]) for i in known)
-        matrix = np.array([vectors[i][:width] for i in known], dtype=float)
-        digest = hashlib.blake2b(matrix.tobytes(), digest_size=16).digest()
+        digest = _plane_digest(vectors, known, width)
     except Exception:
         return [None] * len(vectors)
     marker = tuple(known)
     global _PLANE_KEY, _PLANE_KNOWN, _PLANE_POINTS, _PLANE_FLIGHT
-    with _PLANE_LOCK:
-        if digest == _PLANE_KEY and marker == _PLANE_KNOWN:
-            return _place_rows(len(vectors), marker, _PLANE_POINTS)
-        flight = _PLANE_FLIGHT
-        if flight is None:
-            flight = threading.Event()
-            _PLANE_FLIGHT = flight
-            owner = True
-        else:
-            owner = False
-    if not owner:
-        flight.wait()
+    while True:
         with _PLANE_LOCK:
             if digest == _PLANE_KEY and marker == _PLANE_KNOWN:
                 return _place_rows(len(vectors), marker, _PLANE_POINTS)
-    try:
-        centred = matrix - matrix.mean(axis=0)
-        n_rows, width = centred.shape
-        if n_rows <= width:
-            values, axes = np.linalg.eigh(centred @ centred.T)
-            order = np.argsort(values)[::-1][:2]
-            points = axes[:, order] * np.sqrt(np.maximum(values[order], 0.0))
-        else:
-            values, axes = np.linalg.eigh(centred.T @ centred)
-            order = np.argsort(values)[::-1][:2]
-            points = centred @ axes[:, order]
-        if points.ndim == 1:
-            points = points.reshape(-1, 1)
-        if points.shape[1] == 1:
-            points = np.pad(points, ((0, 0), (0, 1)))
-        scale = np.abs(points).max(axis=0)
-        scale[scale == 0] = 1.0
-        points = points / scale
-        rows = [(float(points[row, 0]), float(points[row, 1])) for row in range(len(marker))]
-    except Exception:
+            flight = _PLANE_FLIGHT
+            if flight is None:
+                flight = threading.Event()
+                _PLANE_FLIGHT = flight
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            flight.wait()
+            continue
         rows = None
-    with _PLANE_LOCK:
-        if rows is not None:
-            _PLANE_KEY = digest
-            _PLANE_KNOWN = marker
-            _PLANE_POINTS = rows
-        if owner and _PLANE_FLIGHT is flight:
-            _PLANE_FLIGHT = None
-            flight.set()
-    if rows is None:
-        return [None] * len(vectors)
-    return _place_rows(len(vectors), marker, rows)
+        try:
+            rows = _solve_plane(vectors, known, width)
+        except Exception:
+            rows = None
+        finally:
+            with _PLANE_LOCK:
+                if rows is not None:
+                    _PLANE_KEY = digest
+                    _PLANE_KNOWN = marker
+                    _PLANE_POINTS = rows
+                if _PLANE_FLIGHT is flight:
+                    _PLANE_FLIGHT = None
+                    flight.set()
+        if rows is None:
+            return [None] * len(vectors)
+        return _place_rows(len(vectors), marker, rows)
 
 
 def _stored_crystal_vectors() -> dict:
