@@ -2629,7 +2629,7 @@ html.nav-drawer-open, html.nav-drawer-open body {{ overflow: hidden; }}
 </style></head><body class="{body_class}">
 <div id="rogmem-progress" aria-hidden="true"><span class="bar"></span></div>
 {channel_bar()}
-<header><a class="brand" href="/admin/crystals" aria-label="ROGMEM">{BRAND_LOCKUP_SVG}</a><nav>{links}</nav><span class="ver">{esc(product_version())}</span>{_nav_model_health()}{_AUDIO_BUTTON}<button type="button" id="nav-toggle" class="nav-toggle" aria-label="打开导航" aria-expanded="false" aria-controls="nav-drawer" hidden><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></button></header>
+<header><a class="brand" href="/admin/crystals" aria-label="ROGMEM">{BRAND_LOCKUP_SVG}</a><nav>{links}</nav><span class="ver">{esc(product_version())}</span>{_nav_model_health()}{audio_button()}<button type="button" id="nav-toggle" class="nav-toggle" aria-label="打开导航" aria-expanded="false" aria-controls="nav-drawer" hidden><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></button></header>
 <main class="{'reader' if reader else ''}">{side}<div class="content">{body}</div></main>
 <dialog id="nav-drawer" class="nav-drawer" aria-label="主导航">
 <div class="nav-drawer-head"><span>导航</span><button type="button" class="nav-close" aria-label="关闭导航"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg></button></div>
@@ -7569,35 +7569,51 @@ header .rga-toggle:focus-visible{outline:2px solid var(--focus-color);outline-of
 @media (prefers-reduced-motion: reduce){.rga-note,.rga-toggle::after{animation:none}.rga-toggle[data-state="loading"] .rga-note{opacity:.7}}
 </style>"""
 
-_AUDIO_BUTTON = """<button type="button" class="rga-toggle" id="rga-toggle" aria-pressed="true" data-state="loading" aria-label="暂停背景音乐" title="暂停背景音乐">
-  <svg class="rga-note" viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" aria-hidden="true" focusable="false">
+_AUDIO_NOTE = """<svg class="rga-note" viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" aria-hidden="true" focusable="false">
     <g transform="translate(1.6 0)">
       <path d="M9 17.5V6.4l8-1.9v11.1" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
       <ellipse class="rga-core" cx="6.4" cy="17.5" rx="2.6" ry="2" fill="currentColor"/>
       <ellipse cx="14.4" cy="15.6" rx="2.6" ry="2" fill="currentColor"/>
     </g>
-  </svg>
-</button>"""
+  </svg>"""
+
+
+def audio_button() -> str:
+    """顶栏音符。开或关以服务端 settings 的 bgm 为准；库还没打开时沿用默认开。"""
+    on = True
+    try:
+        from rogmem.engine import bgm_enabled
+
+        on = bool(bgm_enabled())
+    except Exception:
+        on = True
+    pressed = "true" if on else "false"
+    flag = "1" if on else "0"
+    state = "loading" if on else "paused"
+    label = "暂停背景音乐" if on else "播放背景音乐"
+    return (
+        f'<button type="button" class="rga-toggle" id="rga-toggle" aria-pressed="{pressed}" '
+        f'data-bgm="{flag}" data-state="{state}" aria-label="{label}" title="{label}">\n'
+        f"  {_AUDIO_NOTE}\n</button>"
+    )
 
 _AUDIO_MEDIA = """<audio id="rogmem-graph-bgm" loop preload="none" data-bgm-src="__BGM_SRC__"></audio>"""
 
 _AUDIO_JS = """<script>
 (function () {
   'use strict';
-  var STORE = "rogmem-graph-bgm-v1";
   var POS = "rogmem-bgm-position-v1";
   var VOLUME = 0.45;
   var bgm = document.getElementById("rogmem-graph-bgm");
   var bgmSrc = bgm ? bgm.getAttribute("data-bgm-src") : "";
   var bgmLoaded = false;
   var toggle = document.getElementById("rga-toggle");
-  var playing = true;
-  var state = "loading";
+  var playing = !toggle || toggle.getAttribute("data-bgm") !== "0";
+  var state = (toggle && toggle.getAttribute("data-state")) || "loading";
   var mutedForAutoplay = false;
   var blocked = false;
   var resumeAt = 0;
   var lastSaved = 0;
-  try { playing = localStorage.getItem(STORE) !== "off"; } catch (e) {}
   try { resumeAt = parseFloat(sessionStorage.getItem(POS)) || 0; } catch (e) {}
   if (bgm) bgm.volume = VOLUME;
 
@@ -7695,9 +7711,20 @@ _AUDIO_JS = """<script>
   document.addEventListener("pointerdown", unlock, {passive: true});
   document.addEventListener("keydown", unlock);
   document.addEventListener("touchstart", unlock, {passive: true});
+  function persist() {
+    var want = playing ? "1" : "0";
+    if (toggle) toggle.setAttribute("data-bgm", want);
+    fetch("/admin/api/settings/basic", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({bgm: want})
+    }).then(function (response) {
+      if (response.status === 401) location = "/admin/login";
+    }).catch(function () {});
+  }
   if (toggle) toggle.addEventListener("click", function () {
     playing = !playing;
-    try { localStorage.setItem(STORE, playing ? "on" : "off"); } catch (e) {}
+    persist();
     if (playing) {
       mutedForAutoplay = false;
       blocked = false;
