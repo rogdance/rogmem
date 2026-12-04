@@ -14467,6 +14467,61 @@ def crystal_nav_slice(type_name: str = "", status: str = "active", offset: int =
     return {"items": items, "total": total, "next": start + len(items)}
 
 
+NAV_SEARCH_LIMIT = 20
+
+
+def crystal_nav_search(query: str, limit: int = NAV_SEARCH_LIMIT) -> dict:
+    """Openable crystals for the nav search box.
+
+    Uses the crystal page index (name, published aliases, sketch, body).
+    It does not scan every body, and it does not take the graph or temporal lanes.
+    """
+    text = (query or "").strip()
+    if not text:
+        return {"items": []}
+    from rogmem.crystal_index import excerpt, index_page, published_labels
+
+    match = _match_query(text)
+    if not match:
+        return {"items": []}
+    try:
+        cap = int(limit)
+    except (TypeError, ValueError):
+        cap = NAV_SEARCH_LIMIT
+    if cap < 1:
+        cap = NAV_SEARCH_LIMIT
+    if cap > 50:
+        cap = 50
+    try:
+        rows = db().execute(
+            "SELECT crystal_id FROM fts_crystal WHERE fts_crystal MATCH ? ORDER BY rank, crystal_id LIMIT ?",
+            (match, cap),
+        )
+    except sqlite3.OperationalError:
+        return {"items": []}
+    items = []
+    for row in rows:
+        page = db().execute(
+            """SELECT id, name, status,
+                      IFNULL(body_md,'') AS body_md,
+                      IFNULL(sketch_md,'') AS sketch_md,
+                      IFNULL(envelope_json,'') AS envelope_json
+               FROM crystallizations WHERE id=?""",
+            (row["crystal_id"],),
+        ).fetchone()
+        if not page or page["status"] != "active":
+            continue
+        shown = index_page(
+            page["name"] or "",
+            page["body_md"] or "",
+            page["sketch_md"] or "",
+            published_labels(page["envelope_json"] or "", page["id"]),
+        )
+        snippet = " ".join(excerpt(shown, text, limit=160).split())
+        items.append({"id": page["id"], "name": page["name"] or "", "excerpt": snippet})
+    return {"items": items}
+
+
 def _parse_body_sections(body_md: str) -> dict[str, str]:
     """Split thin ``body_md`` ``## heading`` blocks. Not a thick-blob migrator."""
     sections: dict[str, str] = {}
