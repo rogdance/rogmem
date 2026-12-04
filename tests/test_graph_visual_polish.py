@@ -53,7 +53,7 @@ def test_bgm_starts_on_entry_without_waiting_for_a_gesture():
     page = ui.graph_page()
     assert 'id="rogmem-graph-bgm" loop preload="none"' in page
     assert 'data-bgm-src="' + ui.graph_audio_src() + '"' in page
-    script = page.split('var STORE = "rogmem-graph-bgm-v1"', 1)[1]
+    script = page.split('var POS = "rogmem-bgm-position-v1"', 1)[1]
     # 资产就位后自动尝试出声，不再有"首次交互才 unlock"的硬门槛。
     assert "attempt();" in script
     assert "var unlocked = false" not in page

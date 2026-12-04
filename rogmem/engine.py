@@ -19372,6 +19372,14 @@ def assignments() -> dict:
     return {key: get_setting(key) for key in _ASSIGN_KEYS}
 
 
+def bgm_enabled() -> bool:
+    """全站背景音乐。没存过就是开，和播放器原先各页默认出声一致。"""
+    raw = (get_setting("bgm") or "").strip().lower()
+    if not raw:
+        return True
+    return raw in {"1", "on", "true", "yes"}
+
+
 def basic_config() -> dict:
     store = memory_store()
     return {
@@ -19383,6 +19391,7 @@ def basic_config() -> dict:
         "graph_auto_labels": "1" if graph_auto_labels() else "0",
         "graph_label_budget": str(graph_label_budget()),
         "passwordless": "1" if passwordless_enabled() else "0",
+        "bgm": "1" if bgm_enabled() else "0",
         "store_path": store["path"],
         "store_bytes": store["bytes"],
     }
@@ -19447,7 +19456,13 @@ def save_basic(values: dict) -> dict:
         if raw_open not in {"", "0", "1", "on", "off", "true", "false", "yes", "no"}:
             return {"ok": False, "error": "免密登录要是 0 或 1"}
         passwordless = "1" if raw_open in {"1", "on", "true", "yes"} else "0"
-    if all(item is None for item in (sketch, budget, spin, appellation, auto_labels, label_budget, nas_path, passwordless)):
+    bgm: str | None = None
+    if "bgm" in incoming:
+        raw_bgm = str(incoming.get("bgm") or "").strip().lower()
+        if raw_bgm not in {"", "0", "1", "on", "off", "true", "false", "yes", "no"}:
+            return {"ok": False, "error": "背景音乐要是 0 或 1"}
+        bgm = "1" if raw_bgm in {"1", "on", "true", "yes"} else "0"
+    if all(item is None for item in (sketch, budget, spin, appellation, auto_labels, label_budget, nas_path, passwordless, bgm)):
         return {"ok": True, "config": basic_config()}
     sessions_reset = passwordless == "0" and passwordless_enabled()
     with LOCK:
@@ -19470,6 +19485,8 @@ def save_basic(values: dict) -> dict:
                 generation = int(get_setting("admin_password_generation") or "0") + 1
                 set_setting("admin_password_generation", str(generation))
             set_setting("passwordless", passwordless)
+        if bgm is not None:
+            set_setting("bgm", bgm)
         db().commit()
     saved = {"ok": True, "config": basic_config()}
     if sessions_reset:
