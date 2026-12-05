@@ -10,11 +10,11 @@ Contract (v1):
       "schema": "rogmem-releases/1",
       "generated_at": "2026-11-12T04:30:00Z",
       "channels": {
-        "stable":      { "latest": "V1-...-PUB", "released_at": "..Z" },
+        "stable":      { "latest": "S-V1-...-DEV|PUB", "released_at": "..Z" },
         "prerelease":  { "latest": "V1-...-PRE", "released_at": "..Z" }   # optional
       },
       "releases": [
-        { "tag": "V1-...-PUB|PRE", "channel": "stable|prerelease",
+        { "tag": "S-V1-...-DEV|PUB|PRE", "channel": "stable|prerelease",
           "released_at": "..Z" },
         ...
       ]
@@ -37,13 +37,13 @@ MAX_RESPONSE_BYTES = 256 * 1024
 MAX_RELEASE_ENTRIES = 500
 MAX_URL_LENGTH = 2048
 
-_TAG_PUB = re.compile(r"^(?:S-)?V([1-9]\d*)-(\d{10})-PUB$")
-_TAG_ANY = re.compile(r"^(?:S-)?V([1-9]\d*)-(\d{10})-(PUB|PRE)$")
+_TAG_FORMAL = re.compile(r"^(?:S-)?V([1-9]\d*)-(\d{10})-(DEV|PUB)$")
+_TAG_ANY = re.compile(r"^(?:S-)?V([1-9]\d*)-(\d{10})-(DEV|PUB|PRE)$")
 _UTC_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 
 
 def _tag_sort_key(tag: str) -> tuple[int, int] | None:
-    match = _TAG_PUB.fullmatch(tag) or _TAG_ANY.fullmatch(tag)
+    match = _TAG_ANY.fullmatch(tag)
     if not match:
         return None
     return (int(match.group(1)), int(match.group(2)))
@@ -95,15 +95,15 @@ def _utc(value: Any, label: str) -> str:
     return value
 
 
-def _pub_tag(value: Any, label: str) -> str:
-    if not isinstance(value, str) or not _TAG_PUB.fullmatch(value):
-        raise ManifestError("schema", f"{label} 必须是 V<major>-<10 位>-PUB 格式")
+def _formal_tag(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not _TAG_FORMAL.fullmatch(value):
+        raise ManifestError("schema", f"{label} 必须是 V<major>-<10 位>-DEV 或 -PUB 格式")
     return value
 
 
 def _any_tag(value: Any, label: str) -> str:
     if not isinstance(value, str) or not _TAG_ANY.fullmatch(value):
-        raise ManifestError("schema", f"{label} 必须是 V<major>-<10 位>-(PUB|PRE) 格式")
+        raise ManifestError("schema", f"{label} 必须是 V<major>-<10 位>-(DEV|PUB|PRE) 格式")
     return value
 
 
@@ -111,7 +111,7 @@ def _channel(data: Any, label: str) -> tuple[str, str]:
     if not isinstance(data, dict):
         raise ManifestError("schema", f"{label} 必须是对象")
     return (
-        _pub_tag(data.get("latest"), f"{label}.latest")
+        _formal_tag(data.get("latest"), f"{label}.latest")
         if label == "channels.stable"
         else _any_tag(data.get("latest"), f"{label}.latest"),
         _utc(data.get("released_at"), f"{label}.released_at"),
@@ -162,7 +162,13 @@ def parse_manifest(body: bytes) -> Manifest:
             "schema", f"releases 数量 {len(releases_raw)} 超过上限 {MAX_RELEASE_ENTRIES}"
         )
     releases = tuple(_release_entry(raw, idx) for idx, raw in enumerate(releases_raw))
-    _check_channel_consistency("stable", stable_latest, _TAG_PUB, releases)
+    line = _TAG_FORMAL.fullmatch(stable_latest)
+    if line is None:
+        raise ManifestError("schema", "channels.stable.latest 必须是正式版本")
+    line_pattern = re.compile(
+        rf"^(?:S-)?V([1-9]\d*)-(\d{{10}})-{line.group(3)}$"
+    )
+    _check_channel_consistency("stable", stable_latest, line_pattern, releases)
     if prerelease_latest:
         _check_channel_consistency(
             "prerelease", prerelease_latest, re.compile(r"^(?:S-)?V([1-9]\d*)-(\d{10})-PRE$"), releases

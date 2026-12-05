@@ -147,12 +147,45 @@ def test_stable_latest_must_be_present_in_releases_and_be_the_highest_pub():
 
 
 def test_latest_tag_must_match_release_pattern():
-    for bad_tag in ("v1.0.0", "V1-123-PUB", "V1-2611121012-DEV", "", "V1-2611121012-PRE"):
+    for bad_tag in ("v1.0.0", "V1-123-PUB", "P-V1-2611121012-DEV", "", "V1-2611121012-PRE"):
         bad = _sample()
         bad["channels"]["stable"]["latest"] = bad_tag
         with pytest.raises(ManifestError) as info:
             parse_manifest(_bytes(bad))
         assert info.value.kind == "schema"
+
+
+def test_dev_line_is_a_formal_release_and_does_not_displace_pub():
+    mixed = _sample()
+    mixed["releases"].append(
+        {
+            "tag": "S-V1-2612050130-DEV",
+            "channel": "stable",
+            "released_at": "2026-12-04T17:37:55Z",
+        }
+    )
+    manifest = parse_manifest(_bytes(mixed))
+    assert manifest.stable_latest == "V1-2611121012-PUB"
+
+    dev = _sample()
+    dev["channels"]["stable"] = {
+        "latest": "S-V1-2612050130-DEV",
+        "released_at": "2026-12-04T17:37:55Z",
+    }
+    dev["releases"] = [
+        {
+            "tag": "S-V1-2612050130-DEV",
+            "channel": "stable",
+            "released_at": "2026-12-04T17:37:55Z",
+        },
+        {
+            "tag": "V1-2611132324-PUB",
+            "channel": "stable",
+            "released_at": "2026-11-13T15:26:50Z",
+        },
+    ]
+    parsed = parse_manifest(_bytes(dev))
+    assert parsed.stable_latest == "S-V1-2612050130-DEV"
 
 
 def test_release_entry_tag_may_be_pre_or_pub_but_not_other():

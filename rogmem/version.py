@@ -113,6 +113,18 @@ def release_channel() -> str:
     return ""
 
 
+def line_suffix() -> str:
+    """Formal line of this process. PRE is a pre-release, not a second line.
+
+    The line is the repository's production suffix: private DEV, public PUB.
+    It is never the other repository's suffix.
+    """
+    channel = release_channel()
+    if channel in {"DEV", "PUB"}:
+        return channel
+    return ""
+
+
 def version_label(prefix: str, stamp: str, channel: str = "") -> str:
     """`<prefix>-V1-<stamp>[-<channel>]`. An empty stamp is a build that was never packed."""
     body = stamp if STAMP_RE.fullmatch(stamp or "") else UNPACKED
