@@ -68,6 +68,9 @@ def test_about_page_names_both_versions_and_how_to_read_them():
     assert "Tencent · <a href='https://github.com/Tencent/WeKnora'" in html
     assert "Techartist · <a href='https://codepen.io/VoXelo/pen/dPMeGze'" in html
     assert "<span>署名</span>ROGLAB 顽皮实验室" in html
+    assert "<span>官网</span><a href='https://www.roglab.cn' target='_blank' rel='noopener'>www.roglab.cn</a>" in html
+    links = html.split("<ul class='about-links'>", 1)[1].split("</ul>", 1)[0]
+    assert links.index("署名") < links.index("www.roglab.cn") < links.index("github.com/roglabcn/rogmem")
     assert "Rogdance" not in html
     assert "href='https://github.com/roglabcn/rogmem'" in html
     assert ">https://github.com/roglabcn/rogmem</a>" in html

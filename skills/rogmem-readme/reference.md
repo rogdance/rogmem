@@ -5,7 +5,7 @@
 | README 里的话 | 出处 |
 | --- | --- |
 | 首段产品定义，原句 | `rogmem/ui.py` 的 `about_page` |
-| GitHub。不写个人邮箱和电话 | 同一函数里的关于页链接 |
+| GitHub、官网。不写个人邮箱和电话 | 同一函数里的关于页链接 |
 | 人物速写、工程速写、最近摘录的顺序 | `rogmem/app.py` 的 `guide` |
 | 默认 15000 字 | `rogmem/engine.py` 的 `CORE_BUDGET_DEFAULT`，基础设置页同一数字 |
 | 五类页 | `rogmem/pages_md.py` 的 `PAGE_TYPES` |

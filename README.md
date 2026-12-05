@@ -223,4 +223,5 @@ python3.12 -m rogmem channel
 代码在 [`rogmem/`](rogmem/)。给在这个仓库里工作的智能体的约定在 [`AGENTS.md`](AGENTS.md)。哪些文档已经过期，看 [`docs/CURRENT.md`](docs/CURRENT.md)。
 
 - 署名：ROGLAB 顽皮实验室
+- 官网：[www.roglab.cn](https://www.roglab.cn)
 - GitHub：<https://github.com/roglabcn/rogmem>

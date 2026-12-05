@@ -319,7 +319,7 @@ canvas#neural-network-canvas {
 <p id="login-message" class="login-message" role="status" aria-live="polite"></p>
 <p class="login-hint">初始密码：__INITIAL__</p>
 </main>
-<p class="login-legal">Copyright (c) 2026 by ROGLAB 顽皮实验室 (<a href="https://github.com/roglabcn/rogmem">https://github.com/roglabcn/rogmem</a>)</p>
+<p class="login-legal">Copyright (c) 2026 by ROGLAB 顽皮实验室 (<a href="https://github.com/roglabcn/rogmem">https://github.com/roglabcn/rogmem</a>)<br><a href="https://www.roglab.cn">www.roglab.cn</a></p>
 <script type="importmap">
 {
   "imports": {
@@ -10650,6 +10650,7 @@ def about_page(version: str, release: dict | None = None, plugin: str = "") -> s
 </div>
 <ul class='about-links'>
 <li><span>署名</span>ROGLAB 顽皮实验室</li>
+<li><span>官网</span><a href='https://www.roglab.cn' target='_blank' rel='noopener'>www.roglab.cn</a></li>
 <li><span>GitHub</span><a href='https://github.com/roglabcn/rogmem' target='_blank' rel='noopener'>https://github.com/roglabcn/rogmem</a></li>
 </ul>
 <div class='about-credits'>
