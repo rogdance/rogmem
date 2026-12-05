@@ -8,8 +8,12 @@ from __future__ import annotations
 
 import re
 
-RELEASE_TAG = re.compile(r"^(?:S-)?V([1-9]\d*)-(\d{10})-PUB$")
-LOCAL_TAG = re.compile(r"^(?:S-)?V([1-9]\d*)-(\d{10})(?:-(?:DEV|PUB|PRE))?$")
+# A formal release belongs to one repository line. DEV is private production,
+# PUB is public production. The optional S- marks a server tag; P- is a plugin
+# and is not a server release. Old tags without S- are still server tags.
+FORMAL_TAG = re.compile(r"^(?:S-)?V([1-9]\d*)-(\d{10})-(DEV|PUB)$")
+RELEASE_TAG = FORMAL_TAG
+LOCAL_TAG = re.compile(r"^(?:S-)?V([1-9]\d*)-(\d{10})(?:-(DEV|PUB|PRE))?$")
 
 ERROR_MESSAGES = {
     "ok": "",
@@ -25,44 +29,69 @@ ERROR_MESSAGES = {
     "parse": "核对源返回了无法解析的内容",
     "schema": "核对源内容格式不被支持",
     "too_large": "核对源返回数据过大",
+    "line_absent": "核对源里没有当前正式版本",
     "unknown": "核对没有完成",
 }
 
 TRANSIENT_KINDS = {"ok", "not_modified", "never_checked", ""}
 
 
-def _key(pattern: re.Pattern[str], text: str) -> tuple[int, int] | None:
-    match = pattern.fullmatch(text or "")
-    if not match:
-        return None
-    return int(match.group(1)), int(match.group(2))
-
-
 def relation(local: str, latest: str) -> str:
-    """How the local version compares to the last successful remote tag."""
-    left = _key(LOCAL_TAG, local)
-    right = _key(RELEASE_TAG, latest)
+    """How the local version compares to one formal remote tag.
+
+    DEV and PUB are different lines. A private production build is current
+    only against a DEV tag of the same pack; a public one only against PUB.
+    PRE and a bare pack stamp have no line of their own, so they compare
+    with the formal tag they were handed.
+    """
+    left = LOCAL_TAG.fullmatch(local or "")
+    right = FORMAL_TAG.fullmatch(latest or "")
     if left is None or right is None:
         return ""
-    if left == right:
+    local_suffix = left.group(3) or ""
+    if local_suffix in {"DEV", "PUB"} and local_suffix != right.group(3):
+        return ""
+    left_key = (int(left.group(1)), int(left.group(2)))
+    right_key = (int(right.group(1)), int(right.group(2)))
+    if left_key == right_key:
         return "已是最新"
-    if left < right:
+    if left_key < right_key:
         return "有新版本"
     return "本地较新"
 
 
-def select_latest_from_tags(tags) -> str:
-    """Pick the highest formal PUB tag from an iterable of candidates."""
+def select_latest_from_tags(tags, suffix: str) -> str:
+    """Pick the highest formal tag of this repository line.
+
+    `suffix` is DEV for the private repo and PUB for the public repo.
+    The other line's tags are not candidates, whatever their pack time.
+    """
+    if suffix not in {"DEV", "PUB"}:
+        return ""
     best = ""
     best_key = None
     for tag in tags or []:
-        key = _key(RELEASE_TAG, str(tag or ""))
-        if key is None:
+        text = str(tag or "")
+        match = FORMAL_TAG.fullmatch(text)
+        if match is None or match.group(3) != suffix:
             continue
+        key = (int(match.group(1)), int(match.group(2)))
         if best_key is None or key > best_key:
             best_key = key
-            best = str(tag)
+            best = text
     return best
+
+
+def online_tag(tags, line: str, fallback: str = "") -> str:
+    """The online version this process should recognize.
+
+    A DEV or PUB process sees only that suffix. Anything else keeps the
+    manifest's stable pointer when that pointer is itself a formal tag.
+    """
+    if line in {"DEV", "PUB"}:
+        return select_latest_from_tags(tags, line)
+    text = fallback or ""
+    return text if FORMAL_TAG.fullmatch(text) else ""
 
 
 def error_text(kind: str, fallback: str = "") -> str:

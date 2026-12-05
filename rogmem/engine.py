@@ -20380,7 +20380,8 @@ def _apply_outcome_for_source(outcome, fingerprint: str) -> bool:
     silently discarded.
     """
     from rogmem.release_manifest import ManifestError, parse_manifest
-    from rogmem.release_parser import error_text
+    from rogmem.release_parser import error_text, online_tag
+    from rogmem.version import line_suffix
 
     if fingerprint and fingerprint != _current_fingerprint():
         return False
@@ -20391,7 +20392,16 @@ def _apply_outcome_for_source(outcome, fingerprint: str) -> bool:
         except ManifestError as error:
             _remember_release_failure(error.kind, str(error), fingerprint)
             return False
-        _remember_release_success(manifest.stable_latest, outcome.etag, fingerprint)
+        line = line_suffix()
+        tag = online_tag(
+            [entry.tag for entry in manifest.releases],
+            line,
+            manifest.stable_latest,
+        )
+        if line and not tag:
+            _remember_release_failure("line_absent", "", fingerprint)
+            return False
+        _remember_release_success(tag, outcome.etag, fingerprint)
         return True
     if kind == "not_modified":
         _remember_release_not_modified(fingerprint)

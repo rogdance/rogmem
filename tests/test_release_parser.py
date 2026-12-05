@@ -16,6 +16,7 @@ from rogmem.release_parser import (
     error_text,
     present,
     relation,
+    online_tag,
     select_latest_from_tags,
 )
 
@@ -29,6 +30,9 @@ from rogmem.release_parser import (
         ("V1-2611121012-PUB", True),
         ("V2-2601010000-PUB", True),
         ("V10-2611121012-PUB", True),
+        ("S-V1-2612050130-DEV", True),
+        ("V1-2612050130-DEV", True),
+        ("P-V1-2612050130-DEV", False),
         ("V1-2611121012-PRE", False),
         ("V1-2611121012", False),
         ("V1-未打包", False),
@@ -68,13 +72,51 @@ def test_select_latest_picks_highest_pub_tag():
             "V2-2601010000-PUB",
             "V1-2611081002-PRE",
             "v1.0.0",
-        ]
+        ],
+        "PUB",
     ) == "V2-2601010000-PUB"
 
 
 def test_select_latest_returns_empty_when_nothing_qualifies():
-    assert select_latest_from_tags([]) == ""
-    assert select_latest_from_tags(["bad", "V1-2611081002-PRE", ""]) == ""
+    assert select_latest_from_tags([], "PUB") == ""
+    assert select_latest_from_tags(["bad", "V1-2611081002-PRE", ""], "DEV") == ""
+
+
+def test_private_line_recognizes_the_live_dev_server_release():
+    """私有仓认的是生产实际盖的 DEV，包括现在线上的 S-V1-2612050130-DEV。"""
+    tags = [
+        "S-V1-2612050130-DEV",
+        "S-V1-2611252219-DEV",
+        "V1-2611132324-PUB",
+        "P-V1-2612050130-DEV",
+    ]
+    assert select_latest_from_tags(tags, "DEV") == "S-V1-2612050130-DEV"
+    assert relation("S-V1-2612050130-DEV", "S-V1-2612050130-DEV") == "已是最新"
+    view = present(
+        "S-V1-2612050130-DEV",
+        latest="S-V1-2612050130-DEV",
+        error_kind="ok",
+    )
+    assert view["relation"] == "已是最新"
+    assert view["display"] == "S-V1-2612050130-DEV"
+
+
+def test_online_tag_follows_the_process_line_not_the_other_stable_pointer():
+    tags = ["S-V1-2612050130-DEV", "V1-2611132324-PUB"]
+    assert online_tag(tags, "DEV", "V1-2611132324-PUB") == "S-V1-2612050130-DEV"
+    assert online_tag(tags, "PUB", "S-V1-2612050130-DEV") == "V1-2611132324-PUB"
+    assert online_tag(["S-V1-2612050130-DEV"], "PUB", "S-V1-2612050130-DEV") == ""
+
+
+def test_public_line_does_not_treat_dev_production_as_its_own():
+    """公开仓不把 DEV 生产版本当成自己的 PUB，两个后缀也不互换。"""
+    tags = ["S-V1-2612050130-DEV", "V1-2611132324-PUB"]
+    assert select_latest_from_tags(tags, "PUB") == "V1-2611132324-PUB"
+    assert select_latest_from_tags(["S-V1-2612050130-DEV"], "PUB") == ""
+    assert select_latest_from_tags(tags, "DEV") == "S-V1-2612050130-DEV"
+    assert relation("S-V1-2612050130-PUB", "S-V1-2612050130-DEV") == ""
+    assert relation("S-V1-2612050130-DEV", "S-V1-2612050130-PUB") == ""
+    assert relation("S-V1-2612050130-PUB", "V1-2611132324-PUB") == "本地较新"
 
 
 # ---- relation -----------------------------------------------------------
@@ -83,7 +125,7 @@ def test_select_latest_returns_empty_when_nothing_qualifies():
 def test_relation_identical_build_is_latest():
     assert relation("V1-2611081002-PUB", "V1-2611081002-PUB") == "已是最新"
     assert relation("V1-2611081002-PRE", "V1-2611081002-PUB") == "已是最新"
-    assert relation("V1-2611081002-DEV", "V1-2611081002-PUB") == "已是最新"
+    assert relation("V1-2611081002-DEV", "V1-2611081002-PUB") == ""
     assert relation("V1-2611081002", "V1-2611081002-PUB") == "已是最新"
 
 

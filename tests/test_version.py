@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 
 from rogmem.ui import about_page
-from rogmem.version import product_version, production_suffix, shanghai_stamp
+from rogmem.version import line_suffix, product_version, production_suffix, shanghai_stamp
 
 
 def test_production_suffix_follows_the_repository():
@@ -19,6 +19,17 @@ def test_production_suffix_follows_the_repository():
         assert "other" in str(error)
     else:
         raise AssertionError("unknown repository was given a suffix")
+
+
+def test_line_suffix_is_the_process_channel_and_pre_is_not_a_line(monkeypatch):
+    monkeypatch.setenv("ROGMEM_RELEASE", "DEV")
+    assert line_suffix() == "DEV"
+    monkeypatch.setenv("ROGMEM_RELEASE", "pub")
+    assert line_suffix() == "PUB"
+    monkeypatch.setenv("ROGMEM_RELEASE", "PRE")
+    assert line_suffix() == ""
+    monkeypatch.delenv("ROGMEM_RELEASE", raising=False)
+    assert line_suffix() == ""
 
 
 def test_stamp_uses_shanghai_clock():

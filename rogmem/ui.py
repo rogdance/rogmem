@@ -10538,7 +10538,7 @@ def _about_line_html(release: dict) -> str:
             + _code_span("上次成功 ", last_success_tag)
             + "</span>"
         )
-    elif re.fullmatch(r"V[1-9]\d*-\d{10}-PUB", shown):
+    elif re.fullmatch(r"(?:S-)?V[1-9]\d*-\d{10}-(?:DEV|PUB)", shown):
         primary = f"<span class='about-primary'><code>{esc(shown)}</code></span>"
     elif shown.startswith("请求失败") or kind == "config_invalid":
         primary = f"<span class='about-primary about-fail'>{esc(shown)}</span>"
