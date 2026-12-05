@@ -127,7 +127,7 @@ flowchart LR
 ```text
 请帮我把 ROGMEM 私人记忆中枢部署到我的极空间 NAS，并把这台电脑接成一个宿主。
 
-仓库：https://github.com/rogdance/rogmem
+仓库：https://github.com/roglabcn/rogmem
 
 按这个顺序做：
 
@@ -222,4 +222,4 @@ python3.12 -m rogmem channel
 
 代码在 [`rogmem/`](rogmem/)。给在这个仓库里工作的智能体的约定在 [`AGENTS.md`](AGENTS.md)。哪些文档已经过期，看 [`docs/CURRENT.md`](docs/CURRENT.md)。
 
-- GitHub：<https://github.com/rogdance/rogmem>
+- GitHub：<https://github.com/roglabcn/rogmem>

@@ -344,8 +344,8 @@ def test_login_page_keeps_only_the_password_panel(tmp_path, monkeypatch):
         assert 'class="login-panel"' in page
         assert 'id="neural-network-canvas"' in page
         assert "Copyright (c) 2026 by Rogdance (" in page
-        assert 'href="https://github.com/rogdance/rogmem"' in page
-        assert ">https://github.com/rogdance/rogmem</a>)" in page
+        assert 'href="https://github.com/roglabcn/rogmem"' in page
+        assert ">https://github.com/roglabcn/rogmem</a>)" in page
         assert 'id="nebula"' not in page
         assert "cosmos-graph.min.js" not in page
         assert "spaceDimensions" not in page

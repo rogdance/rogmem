@@ -39,7 +39,7 @@ def test_high_entropy_token_but_not_chinese_prose():
     prose = "这是一段很长的中文说明文字用来确认脱敏不会把普通叙述误判成令牌。"
     assert find_secrets(f"备用口令 {token}") == [token]
     assert find_secrets(prose) == []
-    assert "github.com/rogdance/rogmem" not in find_secrets("仓库 https://github.com/rogdance/rogmem")
+    assert "github.com/roglabcn/rogmem" not in find_secrets("仓库 https://github.com/roglabcn/rogmem")
     assert find_secrets("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef") == []
 
 

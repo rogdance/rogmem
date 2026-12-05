@@ -8,13 +8,13 @@ from rogmem.version import product_version, production_suffix, shanghai_stamp
 
 def test_production_suffix_follows_the_repository():
     """Private rogmem-dev stamps DEV. Public rogmem stamps PUB."""
-    assert production_suffix("https://github.com/rogdance/rogmem-dev.git") == "DEV"
-    assert production_suffix("git@github.com:rogdance/rogmem-dev.git") == "DEV"
-    assert production_suffix("rogdance/rogmem-dev") == "DEV"
-    assert production_suffix("https://github.com/rogdance/rogmem.git") == "PUB"
-    assert production_suffix("rogdance/rogmem") == "PUB"
+    assert production_suffix("https://github.com/roglabcn/rogmem-dev.git") == "DEV"
+    assert production_suffix("git@github.com:roglabcn/rogmem-dev.git") == "DEV"
+    assert production_suffix("roglabcn/rogmem-dev") == "DEV"
+    assert production_suffix("https://github.com/roglabcn/rogmem.git") == "PUB"
+    assert production_suffix("roglabcn/rogmem") == "PUB"
     try:
-        production_suffix("rogdance/other")
+        production_suffix("roglabcn/other")
     except ValueError as error:
         assert "other" in str(error)
     else:
@@ -67,6 +67,9 @@ def test_about_page_names_both_versions_and_how_to_read_them():
     assert "致谢" in html
     assert "Tencent · <a href='https://github.com/Tencent/WeKnora'" in html
     assert "Techartist · <a href='https://codepen.io/VoXelo/pen/dPMeGze'" in html
+    assert "href='https://github.com/roglabcn/rogmem'" in html
+    assert ">https://github.com/roglabcn/rogmem</a>" in html
+    assert "github.com/rogdance" not in html
     assert "cosmos" not in html.lower()
 
 
