@@ -1,4 +1,4 @@
-"""Paths allowed into rogdance/rogmem, and the paths that must stay here.
+"""Paths allowed into roglabcn/rogmem, and the paths that must stay here.
 
 Run this before any copy to the public repository. Exit status is 0 only when
 every tracked file is classified and none of the blocked text sits in a public

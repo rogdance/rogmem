@@ -187,14 +187,14 @@ def propose(source: str) -> dict:
         open_page("概念", "面试评估框架")
     if "面试题设计模板" in source:
         open_page("工程", "面试题设计模板")
-    if "github.com/rogdance/rogmem" in source:
+    if "github.com/roglabcn/rogmem" in source:
         items.append(
             {
                 "op": "open",
                 "type": "工程",
                 "name": "rogmem",
-                "quote": "https://github.com/rogdance/rogmem",
-                "repo": "https://github.com/rogdance/rogmem",
+                "quote": "https://github.com/roglabcn/rogmem",
+                "repo": "https://github.com/roglabcn/rogmem",
             }
         )
         critic["rogmem"] = True

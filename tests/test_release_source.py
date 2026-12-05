@@ -40,8 +40,8 @@ def _no_loopback(monkeypatch):
     [
         "https://example.com/releases.json",
         "https://example.com",
-        "https://rogdance.github.io/rogmem-releases-manifest/releases.json",
-        "https://raw.githubusercontent.com/rogdance/rogmem-releases/main/releases.json",
+        "https://roglabcn.github.io/rogmem-releases-manifest/releases.json",
+        "https://raw.githubusercontent.com/roglabcn/rogmem-releases/main/releases.json",
     ],
 )
 def test_url_validator_accepts_https_public_hosts(_no_loopback, url):
