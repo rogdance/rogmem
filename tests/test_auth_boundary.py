@@ -347,6 +347,10 @@ def test_login_page_keeps_only_the_password_panel(tmp_path, monkeypatch):
         assert "Rogdance" not in page
         assert 'href="https://github.com/roglabcn/rogmem"' in page
         assert ">https://github.com/roglabcn/rogmem</a>)" in page
+        legal = page.split('class="login-legal">', 1)[1].split("</p>", 1)[0]
+        assert 'href="https://www.roglab.cn"' in legal
+        assert ">www.roglab.cn</a>" in legal
+        assert legal.index("ROGLAB 顽皮实验室") < legal.index("www.roglab.cn")
         assert 'id="nebula"' not in page
         assert "cosmos-graph.min.js" not in page
         assert "spaceDimensions" not in page
