@@ -6,12 +6,14 @@ Requires Python 3.12+. Cold-start prompt: installer/COLD_START.md
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
 import re
 import secrets
 import shutil
+import struct
 import threading
 import time
 import urllib.error
@@ -1822,39 +1824,268 @@ _REPLAYABLE = frozenset({"GET", "HEAD", "OPTIONS"})
 # never run twice just because the first hop was slow.
 _IDEMPOTENT_READS = frozenset({"core"})
 _UPSTREAM_READ_TIMEOUT = 30
-# The host hook answers inside a two-second deadline; the resident door does not.
-# An 80 KB opening packet takes the hub seconds to produce. Streaming it down to
-# a two-second client is what produced half answers. The door buffers the whole
-# answer, keeps one short-lived copy, and serves later openings from memory.
+# The host hook answers inside a two-second deadline and does not retry.
+# An opening packet takes the hub seconds to build, so that wait cannot sit on
+# the hook's call. The door keeps the last complete answer and hands it over
+# immediately; refreshing it is background work, one fetch per answer.
 _CORE_CACHE_TTL = 180.0
 _CORE_WARM_INTERVAL = 60.0
 _CORE_CACHE_MAX = 4 * 1024 * 1024
+_CORE_DISK_KEEP = 32
+# Same horizon the hook uses for its own fallback. Older than this is not an opening.
+_CORE_RETAIN_MAX = 7 * 24 * 3600
 
 _core_cache_lock = threading.Lock()
 _core_cache: dict[str, tuple[float, bytes]] = {}
+_core_inflight: dict[str, threading.Event] = {}
+_core_inflight_box: dict[str, tuple[bytes | None, BaseException | None]] = {}
+_seen_projects: set[str] = set()
+_refresh_async = True
+_refresh_deferred: list = []
 
 
 class _IncompleteUpstream(OSError):
     """The hub closed before its own Content-Length. Never hand this to a client."""
 
 
-def _core_cached(key: str) -> bytes | None:
+def _reset_core_memory() -> None:
+    with _core_cache_lock:
+        _core_cache.clear()
+        _core_inflight.clear()
+        _core_inflight_box.clear()
+        _seen_projects.clear()
+    _refresh_deferred.clear()
+
+
+def _core_lookup(key: str, *, fresh_only: bool) -> bytes | None:
     with _core_cache_lock:
         item = _core_cache.get(key)
-        if item and time.monotonic() - item[0] < _CORE_CACHE_TTL:
-            return item[1]
-    return None
+        if not item:
+            return None
+        wall = item[2] if len(item) > 2 else time.time()
+        if time.time() - wall > _CORE_RETAIN_MAX:
+            return None
+        if fresh_only and time.monotonic() - item[0] >= _CORE_CACHE_TTL:
+            return None
+        return item[1]
 
 
-def _core_store(key: str, raw: bytes) -> None:
-    if not raw or len(raw) > _CORE_CACHE_MAX:
+def _core_cached(key: str) -> bytes | None:
+    return _core_lookup(key, fresh_only=True)
+
+
+def _response_status(raw: bytes) -> int:
+    line = raw.split(b"\r\n", 1)[0]
+    parts = line.split(None, 2)
+    if len(parts) < 2:
+        return 0
+    try:
+        return int(parts[1])
+    except ValueError:
+        return 0
+
+
+def _json_payloads(text: str) -> list:
+    stripped = text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            return [json.loads(stripped)]
+        except ValueError:
+            return []
+    found = []
+    for line in stripped.splitlines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            found.append(json.loads(data))
+        except ValueError:
+            continue
+    return found
+
+
+def _core_body_cacheable(raw: bytes) -> bool:
+    """A complete 2xx answer can be served again. An error page must not stick."""
+    if not raw or len(raw) > _CORE_CACHE_MAX or not _response_complete(raw):
+        return False
+    status = _response_status(raw)
+    if status < 200 or status >= 300:
+        return False
+    body = raw.split(b"\r\n\r\n", 1)[1]
+    if b"core timed out" in body:
+        return False
+    for obj in _json_payloads(body.decode("utf-8", errors="replace")):
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("error"):
+            return False
+        result = obj.get("result")
+        if isinstance(result, dict) and result.get("isError"):
+            return False
+    return True
+
+
+def _core_store(key: str, raw: bytes, home: Path | None = None) -> None:
+    if not _core_body_cacheable(raw):
         return
     with _core_cache_lock:
-        _core_cache[key] = (time.monotonic(), raw)
-        if len(_core_cache) > 32:
-            oldest = sorted(_core_cache, key=lambda k: _core_cache[k][0])[: len(_core_cache) - 32]
+        _core_cache[key] = (time.monotonic(), raw, time.time())
+        if len(_core_cache) > _CORE_DISK_KEEP:
+            oldest = sorted(_core_cache, key=lambda k: _core_cache[k][0])[: len(_core_cache) - _CORE_DISK_KEEP]
             for stale in oldest:
                 _core_cache.pop(stale, None)
+    _write_core_disk(home, key, raw)
+
+
+def _pack_core_disk(key: str, raw: bytes) -> bytes:
+    key_bytes = key.encode("utf-8")
+    return b"RGD1" + struct.pack(">I", len(key_bytes)) + key_bytes + raw
+
+
+def _unpack_core_disk(blob: bytes) -> tuple[str, bytes]:
+    if len(blob) < 8 or not blob.startswith(b"RGD1"):
+        raise ValueError("bad door cache")
+    (size,) = struct.unpack(">I", blob[4:8])
+    if size <= 0 or size > 4000 or len(blob) < 8 + size:
+        raise ValueError("bad door cache")
+    key = blob[8 : 8 + size].decode("utf-8")
+    return key, blob[8 + size :]
+
+
+def _core_disk_root(home: Path | None) -> Path | None:
+    if home is None:
+        return None
+    return Path(home) / ".rogmem" / "door-cache"
+
+
+def _write_core_disk(home: Path | None, key: str, raw: bytes) -> None:
+    root = _core_disk_root(home)
+    if root is None:
+        return
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        name = hashlib.sha256(key.encode("utf-8")).hexdigest() + ".bin"
+        # Two refreshes of the same answer must not share one temp file.
+        temp = root / f"{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        temp.write_bytes(_pack_core_disk(key, raw))
+        dest = root / name
+        for attempt in range(5):
+            try:
+                os.replace(temp, dest)
+                break
+            except PermissionError:
+                time.sleep(0.02 * (attempt + 1))
+        else:
+            temp.unlink(missing_ok=True)
+            return
+        files = sorted(root.glob("*.bin"), key=lambda path: path.stat().st_mtime, reverse=True)
+        for old in files[_CORE_DISK_KEEP:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        return
+
+
+def _load_core_disk(home: Path | None) -> None:
+    """A restart still has the last complete answer, so the first opening does not wait."""
+    root = _core_disk_root(home)
+    if root is None or not root.is_dir():
+        return
+    try:
+        files = sorted(root.glob("*.bin"), key=lambda path: path.stat().st_mtime, reverse=True)[:_CORE_DISK_KEEP]
+    except OSError:
+        return
+    stamp = time.monotonic() - _CORE_CACHE_TTL - 1
+    now = time.time()
+    for path in files:
+        try:
+            written = path.stat().st_mtime
+            if now - written > _CORE_RETAIN_MAX:
+                continue
+            key, raw = _unpack_core_disk(path.read_bytes())
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if not _core_body_cacheable(raw):
+            continue
+        with _core_cache_lock:
+            _core_cache.setdefault(key, (stamp, raw, written))
+
+
+def _claim_fetch(key: str) -> tuple[bool, threading.Event]:
+    with _core_cache_lock:
+        current = _core_inflight.get(key)
+        if current is not None:
+            return False, current
+        event = threading.Event()
+        _core_inflight[key] = event
+        return True, event
+
+
+def _wait_fetch(key: str, event: threading.Event) -> bytes:
+    if not event.wait(_UPSTREAM_READ_TIMEOUT + 5):
+        raise TimeoutError("opening packet is not ready")
+    with _core_cache_lock:
+        box = _core_inflight_box.get(key)
+    if box and box[0] is not None:
+        return box[0]
+    if box and box[1] is not None:
+        raise box[1]
+    retained = _core_lookup(key, fresh_only=False)
+    if retained is not None:
+        return retained
+    raise TimeoutError("opening packet is not ready")
+
+
+def _launch_refresh(run) -> None:
+    if _refresh_async:
+        threading.Thread(target=run, daemon=True, name="rogmem-core-refresh").start()
+        return
+    _refresh_deferred.append(run)
+
+
+def _note_opening_project(project: str) -> None:
+    if not project or "\n" in project or len(project) > 300:
+        return
+    with _core_cache_lock:
+        if len(_seen_projects) < 64:
+            _seen_projects.add(project)
+
+
+def _plausible_project(text: str) -> bool:
+    if not text or "\n" in text or "\r" in text or len(text) > 300:
+        return False
+    return "://" in text or text.startswith("git@")
+
+
+def _known_opening_projects(home: Path | None) -> list[str]:
+    """Projects this machine's hook has actually asked for, plus the empty opening."""
+    found = {""}
+    with _core_cache_lock:
+        found.update(_seen_projects)
+    if home is not None:
+        root = Path(home) / ".rogmem" / "hook-core"
+        if root.is_dir():
+            for path in root.glob("*.project"):
+                try:
+                    text = path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    continue
+                if _plausible_project(text):
+                    found.add(text)
+    return sorted(found, key=lambda item: (item != "", item))
+
+
+def _installed_plugin_version(home: Path | None) -> str:
+    if home is None:
+        return ""
+    try:
+        data = json.loads((Path(home) / ".rogmem" / "plugin.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("version") or "").strip()[:80]
 
 
 def _expected_length(raw: bytes) -> int | None:
@@ -1912,19 +2143,53 @@ def _door_credentials(home: Path | None) -> tuple[str, str]:
     return "", ""
 
 
-def _warm_core_loop(home: Path | None, listen: int) -> None:
-    """Pay the hub's multi-second cost here, where there is no host deadline.
+def _core_parts(body: bytes | None, headers: dict[str, str]) -> tuple[str, str, int, str]:
+    """Device plus the arguments that change an opening packet. The plugin header does not."""
+    device = ""
+    for key, value in headers.items():
+        if key.lower() == "x-rogmem-device":
+            device = str(value)
+            break
+    project = ""
+    before = ""
+    budget = 0
+    try:
+        obj = json.loads((body or b"").decode("utf-8"))
+        args = (obj.get("params") or {}).get("arguments") or {}
+        if not isinstance(args, dict):
+            args = {}
+        project = str(args.get("project") or "")
+        before = str(args.get("before") or "")
+    except (ValueError, UnicodeDecodeError, AttributeError, TypeError):
+        return device, "", 0, ""
+    try:
+        budget = int(args.get("budget") or 0)
+    except (TypeError, ValueError):
+        budget = 0
+    return device, project, budget, before
 
-    Every host opening then hits the in-memory copy inside its two-second budget.
-    The request goes through this same door, so buffering, completeness checking
-    and cache storage stay in one code path.
+
+def _opening_request(project: str) -> bytes:
+    arguments: dict[str, str] = {}
+    if project:
+        arguments["project"] = project
+    return json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "core", "arguments": arguments}},
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _warm_core_loop(home: Path | None, listen: int) -> None:
+    """Build opening packets where no hook is waiting.
+
+    The hook asks for a project. Warming only the empty arguments leaves every
+    real opening to wait on the hub and die at the hook's two-second deadline.
+    A retained answer is returned at once; the fetch that refreshes it shares
+    one in-flight slot with any hook that arrives at the same moment.
     """
     import urllib.request
 
-    body = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "core", "arguments": {}}},
-        ensure_ascii=False,
-    ).encode("utf-8")
+    _load_core_disk(home)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while True:
         token, device = _door_credentials(home)
@@ -1936,12 +2201,21 @@ def _warm_core_loop(home: Path | None, listen: int) -> None:
             }
             if device:
                 headers["X-Rogmem-Device"] = device
-            req = Request(f"http://127.0.0.1:{listen}/mcp", data=body, headers=headers, method="POST")
-            try:
-                with opener.open(req, timeout=_UPSTREAM_READ_TIMEOUT) as resp:
-                    resp.read()
-            except Exception:  # noqa: BLE001
-                pass
+            plugin = _installed_plugin_version(home)
+            if plugin:
+                headers["X-Rogmem-Plugin"] = plugin
+            for project in _known_opening_projects(home):
+                req = Request(
+                    f"http://127.0.0.1:{listen}/mcp",
+                    data=_opening_request(project),
+                    headers=headers,
+                    method="POST",
+                )
+                try:
+                    with opener.open(req, timeout=_UPSTREAM_READ_TIMEOUT) as resp:
+                        resp.read()
+                except Exception:  # noqa: BLE001
+                    pass
         time.sleep(_CORE_WARM_INTERVAL)
 
 
@@ -2203,19 +2477,8 @@ class _Proxy(BaseHTTPRequestHandler):
         return str(params.get("name") or "").strip() if isinstance(params, dict) else ""
 
     def _core_key(self, body: bytes | None, headers: dict[str, str]) -> str:
-        device = ""
-        for key, value in headers.items():
-            if key.lower() == "x-rogmem-device":
-                device = str(value)
-                break
-        project = ""
-        try:
-            obj = json.loads((body or b"").decode("utf-8"))
-            args = (obj.get("params") or {}).get("arguments") or {}
-            project = str(args.get("project") or "")
-        except (ValueError, UnicodeDecodeError, AttributeError):
-            project = ""
-        return device + "\ncore\n" + project
+        device, project, budget, before = _core_parts(body, headers)
+        return "\n".join((device, "core", project, str(budget), before))
 
     def _write_bytes(self, raw: bytes) -> None:
         try:
@@ -2267,41 +2530,81 @@ class _Proxy(BaseHTTPRequestHandler):
             raise _IncompleteUpstream("hub closed before its Content-Length")
         return raw
 
-    def _serve_core(self, body: bytes | None, headers: dict[str, str]) -> None:
-        key = self._core_key(body, headers)
-        hit = _core_cached(key)
-        if hit is not None:
-            self._write_bytes(hit)
-            return
+    def _fetch_upstream(self, body: bytes | None, headers: dict[str, str]) -> bytes:
         last: BaseException | None = None
         for origin, target, cached in self._places():
             try:
-                raw = self._buffered_hop(origin, target, cached, body, headers)
+                return self._buffered_hop(origin, target, cached, body, headers)
             except Exception as exc:  # noqa: BLE001
                 last = exc
-                continue
-            _core_store(key, raw)
-            try:
-                self._write_bytes(raw)
-            except Exception:  # noqa: BLE001
-                # A hook with a two-second budget may already be gone. Keep the
-                # full answer so its one quick retry succeeds from the cache.
-                pass
-            return
         found = self._another_binding()
         if found:
             try:
-                raw = self._buffered_hop(found, 0, True, body, headers)
+                return self._buffered_hop(found, 0, True, body, headers)
             except Exception as exc:  # noqa: BLE001
                 last = exc
-            else:
-                _core_store(key, raw)
-                try:
-                    self._write_bytes(raw)
-                except Exception:  # noqa: BLE001
-                    pass
-                return
         raise last or OSError("没有找到这份中枢")
+
+    def _finish_fetch(self, key: str, event: threading.Event, body: bytes | None, headers: dict[str, str]) -> bytes:
+        try:
+            raw = self._fetch_upstream(body, headers)
+            if _core_body_cacheable(raw):
+                _core_store(key, raw, getattr(self, "home", None))
+            with _core_cache_lock:
+                _core_inflight_box[key] = (raw, None)
+            return raw
+        except Exception as exc:
+            with _core_cache_lock:
+                _core_inflight_box[key] = (None, exc)
+            raise
+        finally:
+            with _core_cache_lock:
+                if _core_inflight.get(key) is event:
+                    _core_inflight.pop(key, None)
+            event.set()
+
+    def _schedule_refresh(self, key: str, body: bytes | None, headers: dict[str, str]) -> None:
+        owner, event = _claim_fetch(key)
+        if not owner:
+            return
+
+        def run() -> None:
+            try:
+                self._finish_fetch(key, event, body, headers)
+            except Exception:
+                return
+
+        _launch_refresh(run)
+
+    def _serve_core(self, body: bytes | None, headers: dict[str, str]) -> None:
+        """Hand back a complete opening answer without waiting for the hub to build one.
+
+        The hook has one try and a two-second deadline. A fresh copy is the
+        answer. A retained copy is the answer too, and the hub is asked again
+        off to the side. Only the first time this door has nothing does the
+        caller wait, and every concurrent caller shares that one fetch.
+        """
+        _device, project, _budget, before = _core_parts(body, headers)
+        _note_opening_project(project)
+        key = self._core_key(body, headers)
+        fresh = _core_cached(key)
+        if fresh is not None:
+            self._write_bytes(fresh)
+            return
+        retained = _core_lookup(key, fresh_only=False)
+        if retained is not None and before == "":
+            self._schedule_refresh(key, body, headers)
+            try:
+                self._write_bytes(retained)
+            except Exception:
+                return
+            return
+        owner, event = _claim_fetch(key)
+        raw = self._finish_fetch(key, event, body, headers) if owner else _wait_fetch(key, event)
+        try:
+            self._write_bytes(raw)
+        except Exception:
+            return
 
     def _pipe(self, body: bytes | None, headers: dict[str, str]) -> None:
         """Copy the hub's response bytes. This machine only adds its own request headers."""
@@ -2361,6 +2664,7 @@ def open_system_browser(url: str) -> bool:
 
 
 def forward(listen: int, target: int, home: Path | None = None, hub: str = "") -> ThreadingHTTPServer:
+    _load_core_disk(home)
     handler = type(
         "BoundProxy",
         (_Proxy,),
@@ -2620,6 +2924,7 @@ def start_session_service(plist: Path) -> bool:
 
 def forward_origin(listen: int, origin: str, home: Path | None = None, hub: str = "") -> ThreadingHTTPServer:
     """Present a remote hub as the local door. The browser session rides along when set."""
+    _load_core_disk(home)
     handler = type(
         "BoundProxy",
         (_Proxy,),
