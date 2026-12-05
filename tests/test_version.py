@@ -3,7 +3,13 @@
 from datetime import datetime, timezone
 
 from rogmem.ui import about_page
-from rogmem.version import line_suffix, product_version, production_suffix, shanghai_stamp
+from rogmem.version import (
+    line_suffix,
+    product_version,
+    production_suffix,
+    release_repo,
+    shanghai_stamp,
+)
 
 
 def test_production_suffix_follows_the_repository():
@@ -19,6 +25,20 @@ def test_production_suffix_follows_the_repository():
         assert "other" in str(error)
     else:
         raise AssertionError("unknown repository was given a suffix")
+
+
+def test_release_repo_follows_the_suffix_and_is_not_swapped():
+    """DEV is registered on the private repo. PUB is the public mirror."""
+    assert release_repo("DEV") == "roglabcn/rogmem-dev"
+    assert release_repo("dev") == "roglabcn/rogmem-dev"
+    assert release_repo("PUB") == "roglabcn/rogmem"
+    assert release_repo("DEV") != release_repo("PUB")
+    try:
+        release_repo("PRE")
+    except ValueError as error:
+        assert "PRE" in str(error)
+    else:
+        raise AssertionError("pre-release was given a release repository")
 
 
 def test_line_suffix_is_the_process_channel_and_pre_is_not_a_line(monkeypatch):

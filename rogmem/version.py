@@ -77,6 +77,10 @@ def repository_slug(repository: str) -> str:
     return text
 
 
+PRIVATE_RELEASE_REPO = "roglabcn/rogmem-dev"
+PUBLIC_RELEASE_REPO = "roglabcn/rogmem"
+
+
 def production_suffix(repository: str) -> str:
     """Private repo rogmem-dev stamps DEV. Public repo rogmem stamps PUB."""
     slug = repository_slug(repository)
@@ -85,6 +89,21 @@ def production_suffix(repository: str) -> str:
     if slug == "rogmem":
         return "PUB"
     raise ValueError(f"仓库 {repository!r} 没有正式版本后缀")
+
+
+def release_repo(suffix: str) -> str:
+    """Where a formal suffix is registered.
+
+    DEV stays on the private repo. PUB is the public mirror of the same
+    pack time. The server that is actually running stays the private
+    repo's DEV build; this does not swap the two suffixes.
+    """
+    key = (suffix or "").strip().upper()
+    if key == "DEV":
+        return PRIVATE_RELEASE_REPO
+    if key == "PUB":
+        return PUBLIC_RELEASE_REPO
+    raise ValueError(f"正式版本 {suffix!r} 没有登记仓库")
 
 
 def checkout_origin(root: Path) -> str:
