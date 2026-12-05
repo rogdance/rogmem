@@ -343,7 +343,8 @@ def test_login_page_keeps_only_the_password_panel(tmp_path, monkeypatch):
         assert "color: var(--text-muted)" in page
         assert 'class="login-panel"' in page
         assert 'id="neural-network-canvas"' in page
-        assert "Copyright (c) 2026 by Rogdance (" in page
+        assert "Copyright (c) 2026 by ROGLAB 顽皮实验室 (" in page
+        assert "Rogdance" not in page
         assert 'href="https://github.com/roglabcn/rogmem"' in page
         assert ">https://github.com/roglabcn/rogmem</a>)" in page
         assert 'id="nebula"' not in page

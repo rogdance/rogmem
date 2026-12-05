@@ -31,6 +31,8 @@ def _about_lead() -> str:
 
 def test_readme_keeps_the_about_sentence_and_contacts():
     assert _about_lead() in README
+    assert "署名：ROGLAB 顽皮实验室" in README
+    assert "Rogdance" not in README
     assert "https://github.com/roglabcn/rogmem" in README
     raw = os.environ.get("ROGMEM_PRIVATE_NEEDLES", "")
     for needle in (part.strip() for part in raw.split(",") if part.strip()):

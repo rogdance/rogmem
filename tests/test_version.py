@@ -67,6 +67,8 @@ def test_about_page_names_both_versions_and_how_to_read_them():
     assert "致谢" in html
     assert "Tencent · <a href='https://github.com/Tencent/WeKnora'" in html
     assert "Techartist · <a href='https://codepen.io/VoXelo/pen/dPMeGze'" in html
+    assert "<span>署名</span>ROGLAB 顽皮实验室" in html
+    assert "Rogdance" not in html
     assert "href='https://github.com/roglabcn/rogmem'" in html
     assert ">https://github.com/roglabcn/rogmem</a>" in html
     assert "github.com/rogdance" not in html
